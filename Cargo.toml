@@ -1082,14 +1082,16 @@ scratch = { path = "tooling/corgi/patches/scratch" }
 split-debuginfo = "unpacked"
 incremental = true
 codegen-units = 16
-debug = "limited"
+# Zzed: line tables keep file:line in backtraces at a fraction of the disk use
+# of "limited". Use the `dbg` profile when a debugger needs variables.
+debug = "line-tables-only"
 
 # mirror configuration for crates compiled for the build platform
 # (without this cargo will compile ~400 crates twice)
 [profile.dev.build-override]
 codegen-units = 16
 split-debuginfo = "unpacked"
-debug = "limited"
+debug = "line-tables-only"
 
 # "debug" is a reserved profile name.
 [profile.dbg]
