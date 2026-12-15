@@ -90,6 +90,13 @@ impl AcpThread {
             | ToolCallStatus::InProgress
             | ToolCallStatus::WaitingForConfirmation
             | ToolCallStatus::Paused => {
+                // Reopening a thread replays its old tool calls (Claude Code replays edits as
+                // pending, then completed). Keep/Reject decisions aren't saved, so tracking
+                // them would bring back edits the user already kept. Only track edits made
+                // during a live turn; a subagent's turn runs on its parent thread.
+                if self.running_turn.is_none() && self.parent_session_id.is_none() {
+                    return;
+                }
                 for path in edited_paths(call) {
                     self.zzed_begin_external_edit(id.clone(), path, cx);
                 }
