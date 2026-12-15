@@ -149,7 +149,9 @@ pub(super) fn select_handoff_summary_model(
             move |model, should_be_favorite, cx| {
                 toggle_in_settings(model, should_be_favorite, fs.clone(), cx)
             },
-            false,
+            // The popover style draws the elevated background; the embedded
+            // one expects a container that a workspace modal doesn't give.
+            true,
             focus_handle,
             window,
             cx,
