@@ -161,6 +161,13 @@ pub fn init(cx: &mut App) {
             },
         );
 
+        workspace.register_action(|workspace, _: &git::Refresh, window, cx| {
+            let git_store = workspace.project().read(cx).git_store().clone();
+            git_store
+                .update(cx, |git_store, cx| git_store.refresh_repositories(cx))
+                .detach_and_notify_err(workspace.weak_handle(), window, cx);
+        });
+
         let project = workspace.project().read(cx);
         if project.is_read_only(cx) {
             return;

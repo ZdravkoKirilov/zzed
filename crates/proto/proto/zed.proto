@@ -527,6 +527,9 @@ message Envelope {
     ResolveGlobalSkillPath resolve_global_skill_path = 502;
     ResolveGlobalSkillPathResponse resolve_global_skill_path_response = 503;
     ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504; // current max
+
+    // Zzed: fork-only messages use 10000+ so upstream's sequential ids never collide on rebase.
+    RefreshGitRepositories refresh_git_repositories = 10000;
   }
 
   reserved 87 to 88;

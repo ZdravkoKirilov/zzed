@@ -2801,3 +2801,65 @@ mod repository_activation_tests {
         });
     }
 }
+
+mod refresh_tests {
+    use fs::FakeFs;
+    use gpui::TestAppContext;
+    use serde_json::json;
+    use settings::SettingsStore;
+    use util::path;
+
+    use crate::Project;
+
+    fn init_test(cx: &mut TestAppContext) {
+        zlog::init_test();
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_refresh_picks_up_changes_without_fs_events(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(path!("/root"), json!({ ".git": {}, "a.txt": "a" }))
+            .await;
+        fs.set_branch_name(path!("/root/.git").as_ref(), Some("main"));
+
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        cx.executor().run_until_parked();
+
+        let branch_name = |cx: &mut TestAppContext| {
+            project.read_with(cx, |project, cx| {
+                let repository = project.active_repository(cx).unwrap();
+                repository
+                    .read(cx)
+                    .branch
+                    .as_ref()
+                    .map(|branch| branch.name().to_string())
+            })
+        };
+        assert_eq!(branch_name(cx).as_deref(), Some("main"));
+
+        // Simulate a change made outside Zed that the file watcher missed.
+        fs.with_git_state(path!("/root/.git").as_ref(), false, |state| {
+            state.branches.insert("feature".into());
+            state.current_branch_name = Some("feature".into());
+        })
+        .unwrap();
+        cx.executor().run_until_parked();
+        assert_eq!(branch_name(cx).as_deref(), Some("main"));
+
+        project
+            .update(cx, |project, cx| {
+                project
+                    .git_store()
+                    .update(cx, |git_store, cx| git_store.refresh_repositories(cx))
+            })
+            .await
+            .unwrap();
+        cx.executor().run_until_parked();
+        assert_eq!(branch_name(cx).as_deref(), Some("feature"));
+    }
+}

@@ -1221,6 +1221,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_remove_remote);
         client.add_entity_request_handler(Self::handle_delete_branch);
         client.add_entity_request_handler(Self::handle_git_init);
+        client.add_entity_request_handler(Self::handle_refresh_repositories);
         client.add_entity_request_handler(Self::handle_push);
         client.add_entity_request_handler(Self::handle_pull);
         client.add_entity_request_handler(Self::handle_fetch);
@@ -1292,6 +1293,30 @@ impl GitStore {
             });
         }
         cx.emit(GitStoreEvent::GlobalConfigurationUpdated);
+    }
+
+    /// Rescans every known repository's status and branch now, rather than
+    /// waiting for a file-system event. On a remote project the host rescans.
+    pub fn refresh_repositories(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        match &self.state {
+            GitStoreState::Local { .. } => {
+                self.rescan_repositories(cx);
+                Task::ready(Ok(()))
+            }
+            GitStoreState::Remote {
+                upstream_client,
+                upstream_project_id,
+                ..
+            } => {
+                let request = upstream_client.request(proto::RefreshGitRepositories {
+                    project_id: *upstream_project_id,
+                });
+                cx.background_spawn(async move {
+                    request.await?;
+                    Ok(())
+                })
+            }
+        }
     }
 
     fn set_active_repo_id(&mut self, repo_id: RepositoryId, cx: &mut Context<Self>) {
@@ -3605,6 +3630,16 @@ impl GitStore {
         cx.update(|cx| this.read(cx).git_init(path, name, cx))
             .await?;
 
+        Ok(proto::Ack {})
+    }
+
+    async fn handle_refresh_repositories(
+        this: Entity<Self>,
+        _envelope: TypedEnvelope<proto::RefreshGitRepositories>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::Ack> {
+        this.update(&mut cx, |this, cx| this.refresh_repositories(cx))
+            .await?;
         Ok(proto::Ack {})
     }
 

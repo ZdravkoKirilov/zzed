@@ -132,6 +132,8 @@ actions!(
         GenerateCommitMessage,
         /// Initializes a new git repository.
         Init,
+        /// Rescans the project's git repositories now, picking up changes made outside Zed.
+        Refresh,
         /// Opens all modified files in the editor.
         OpenModifiedFiles,
         /// Opens the current file in a solo diff view.

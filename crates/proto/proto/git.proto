@@ -259,6 +259,10 @@ message GitInit {
   string fallback_branch_name = 3;
 }
 
+message RefreshGitRepositories {
+  uint64 project_id = 1;
+}
+
 message GitClone {
   uint64 project_id = 1;
   string abs_path = 2;
