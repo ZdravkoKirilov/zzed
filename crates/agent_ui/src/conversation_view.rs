@@ -41,6 +41,7 @@ use markdown::{
 use parking_lot::{Mutex, RwLock};
 use project::{AgentId, AgentServerStore, Project, ProjectEntryId, ProjectPath};
 
+use crate::agent_images::{AgentImages, ImageFile, PreviewImage, open_image_preview};
 use crate::conversation_view::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
 };
@@ -4201,6 +4202,7 @@ fn render_agent_markdown(
 ) -> MarkdownElement {
     let workspace = workspace.clone();
     let worktree_roots = code_span_resolver.worktree_roots(cx);
+    let images = code_span_resolver.images().clone();
     let resolver = code_span_resolver.clone();
     MarkdownElement::new(markdown, style)
         .code_block_renderer(markdown::CodeBlockRenderer::Default {
@@ -4208,7 +4210,31 @@ fn render_agent_markdown(
             wrap_button_visibility: markdown::WrapButtonVisibility::VisibleOnHover,
             border: false,
         })
-        .image_resolver(move |dest_url, _cx| resolve_agent_image(dest_url, &worktree_roots))
+        .image_resolver({
+            let images = images.clone();
+            move |dest_url, cx| {
+                images
+                    .read(cx)
+                    .locate(dest_url, cx)
+                    .map(|location| AgentImages::image_source(&images, &location))
+                    .or_else(|| resolve_agent_image(dest_url, &worktree_roots))
+            }
+        })
+        .on_image_click({
+            let workspace = workspace.clone();
+            move |source, dest_url, window, cx| {
+                let location = images.read(cx).locate(&dest_url, cx);
+                let preview = PreviewImage {
+                    source,
+                    image: location
+                        .as_ref()
+                        .and_then(|location| images.read(cx).loaded_image(location)),
+                    file: location.map(ImageFile::Location),
+                    title: Some(dest_url),
+                };
+                open_image_preview(&workspace, preview, window, cx);
+            }
+        })
         .on_url_click(move |text, window, cx| {
             thread_view::open_link(text, &workspace, window, cx);
         })
@@ -4230,17 +4256,23 @@ const CODE_SPAN_CACHE_CAPACITY: NonZeroUsize = match NonZeroUsize::new(2048) {
 
 struct AgentCodeSpanResolverInner {
     project: WeakEntity<Project>,
+    images: Entity<AgentImages>,
     cache: Mutex<LruCache<Arc<str>, Option<SharedString>>>,
 }
 
 impl AgentCodeSpanResolver {
-    pub(crate) fn new(project: &WeakEntity<Project>, _cx: &App) -> Self {
+    pub(crate) fn new(project: &WeakEntity<Project>, cx: &mut App) -> Self {
         Self {
             inner: Arc::new(AgentCodeSpanResolverInner {
                 project: project.clone(),
+                images: cx.new(|_| AgentImages::new(project.clone())),
                 cache: Mutex::new(LruCache::new(CODE_SPAN_CACHE_CAPACITY)),
             }),
         }
+    }
+
+    pub(crate) fn images(&self) -> &Entity<AgentImages> {
+        &self.inner.images
     }
 
     pub(crate) fn clear_cache(&self) {
@@ -11106,6 +11138,15 @@ pub(crate) mod tests {
     ) -> (Entity<ConversationView>, &mut VisualTestContext) {
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
+        setup_conversation_view_for_project(agent, project, initial_content, cx).await
+    }
+
+    async fn setup_conversation_view_for_project(
+        agent: impl AgentServer + 'static,
+        project: Entity<Project>,
+        initial_content: Option<AgentInitialContent>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<ConversationView>, &mut VisualTestContext) {
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
@@ -13413,6 +13454,91 @@ pub(crate) mod tests {
             1,
             "replacement content in the original expanded thought should be searchable",
         );
+    }
+
+    #[gpui::test]
+    async fn test_collapsed_tool_call_shows_image_thumbnail(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
+            acp_v1::ToolCall::new("screenshot", "browser_take_screenshot")
+                .status(acp_v1::ToolCallStatus::Completed)
+                .content(vec![acp_v1::ToolCallContent::Content(
+                    acp_v1::Content::new(png_image()),
+                )]),
+        )]);
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection, "Take a screenshot", cx).await;
+
+        assert!(
+            cx.debug_bounds("agent-output-image").is_none(),
+            "the tool call output should start collapsed"
+        );
+        let thumbnail = cx
+            .debug_bounds("agent-image-thumbnail")
+            .expect("a collapsed tool call should still show its screenshot");
+        assert!(thumbnail.size.width > px(0.) && thumbnail.size.height > px(0.));
+
+        cx.simulate_click(thumbnail.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let workspace = conversation_view.read_with(cx, |view, _| view.workspace.clone());
+        workspace
+            .update(cx, |workspace, cx| {
+                assert!(
+                    workspace
+                        .active_modal::<crate::agent_images::ImagePreviewModal>(cx)
+                        .is_some(),
+                    "clicking a thumbnail should open the full-size preview"
+                );
+            })
+            .expect("workspace should be alive");
+    }
+
+    #[gpui::test]
+    async fn test_screenshot_path_mentioned_by_agent_shows_thumbnail(cx: &mut TestAppContext) {
+        use base64::Engine as _;
+
+        init_test(cx);
+        let acp_v1::ContentBlock::Image(image) = png_image() else {
+            unreachable!();
+        };
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(image.data)
+            .expect("fixture is valid base64");
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(util::path!("/project"), serde_json::json!({ "shots": {} }))
+            .await;
+        fs.insert_file(util::path!("/project/shots/page.png"), png_bytes)
+            .await;
+        let project = Project::test(fs, [Path::new(util::path!("/project"))], cx).await;
+
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Saved the screenshot to `shots/page.png`.".into()),
+        )]);
+        let (conversation_view, cx) = setup_conversation_view_for_project(
+            StubAgentServer::new(connection),
+            project,
+            None,
+            cx,
+        )
+        .await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Take a screenshot", cx))
+            .await
+            .expect("prompt should succeed");
+        cx.run_until_parked();
+        // The first frame starts loading the file through the project.
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let thumbnail = cx
+            .debug_bounds("agent-image-thumbnail")
+            .expect("a screenshot path in the reply should get a thumbnail");
+        assert!(thumbnail.size.width > px(0.) && thumbnail.size.height > px(0.));
     }
 
     #[gpui::test]

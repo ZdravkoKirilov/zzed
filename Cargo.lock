@@ -527,6 +527,7 @@ dependencies = [
  "project",
  "prompt_store",
  "proto",
+ "pulldown-cmark 0.13.6",
  "rand 0.9.4",
  "release_channel",
  "remote",

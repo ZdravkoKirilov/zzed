@@ -52,7 +52,10 @@ use ui::{
 use url::Url;
 // Zzed: used by "Reply to selection".
 use crate::ReplyToSelection;
-use gpui::{EntityId, MouseButton, MouseDownEvent, Pixels, deferred, px};
+use crate::agent_images::{
+    AgentImages, ImageFile, PreviewImage, open_image_preview, render_image_thumbnail,
+};
+use gpui::{EntityId, ImageSource, MouseButton, MouseDownEvent, Pixels, deferred, px};
 use util::markdown::source_position_from_fragment;
 use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME};
 
@@ -7897,36 +7900,41 @@ impl ThreadView {
             }) => {
                 let mut is_blank = true;
 
-                let message_body = v_flex()
-                    .w_full()
-                    .gap_3()
-                    .children(chunks.iter().enumerate().filter_map(
-                        |(chunk_ix, chunk)| match chunk {
-                            AssistantMessageChunk::Message { block, .. } => {
-                                let this_is_blank = !block.visible_content(cx);
-                                is_blank = is_blank && this_is_blank;
-                                (!this_is_blank).then(|| {
-                                    div()
-                                        .id(("assistant-message-chunk", chunk_ix))
-                                        .child(self.render_message_content(
+                let message_body =
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .children(chunks.iter().enumerate().filter_map(|(chunk_ix, chunk)| {
+                            match chunk {
+                                AssistantMessageChunk::Message { block, .. } => {
+                                    let this_is_blank = !block.visible_content(cx);
+                                    is_blank = is_blank && this_is_blank;
+                                    (!this_is_blank).then(|| {
+                                        v_flex()
+                                            .id(("assistant-message-chunk", chunk_ix))
+                                            .gap_2()
+                                            .child(self.render_message_content(
+                                                entry_ix, chunk_ix, block, window, cx,
+                                            ))
+                                            .children(self.render_mentioned_images(
+                                                entry_ix, chunk_ix, block, cx,
+                                            ))
+                                            .into_any_element()
+                                    })
+                                }
+                                AssistantMessageChunk::Thought { block, .. } => {
+                                    let this_is_blank = !block.visible_content(cx);
+                                    is_blank = is_blank && this_is_blank;
+                                    (!this_is_blank).then(|| {
+                                        self.render_thinking_block(
                                             entry_ix, chunk_ix, block, window, cx,
-                                        ))
+                                        )
                                         .into_any_element()
-                                })
+                                    })
+                                }
                             }
-                            AssistantMessageChunk::Thought { block, .. } => {
-                                let this_is_blank = !block.visible_content(cx);
-                                is_blank = is_blank && this_is_blank;
-                                (!this_is_blank).then(|| {
-                                    self.render_thinking_block(
-                                        entry_ix, chunk_ix, block, window, cx,
-                                    )
-                                    .into_any_element()
-                                })
-                            }
-                        },
-                    ))
-                    .into_any();
+                        }))
+                        .into_any();
 
                 assistant_message_is_blank = is_blank;
 
@@ -10798,6 +10806,9 @@ impl ThreadView {
                     )
                 }
             })
+            .when(has_image_content && !is_open, |this| {
+                this.child(self.render_tool_call_image_thumbnails(tool_call, cx))
+            })
             .children(tool_output_display);
 
         v_flex()
@@ -12741,7 +12752,7 @@ impl ThreadView {
                         .border_color(self.tool_card_border_color(cx))
                 }
             })
-            .when_some(location, |this, _loc| {
+            .when_some(location.clone(), |this, _loc| {
                 this.child(
                     h_flex().w_full().justify_end().child(
                         Button::new(("go-to-file", entry_ix), "Go to File")
@@ -12752,13 +12763,128 @@ impl ThreadView {
                     ),
                 )
             })
-            .child(
-                img(image)
-                    .max_w_96()
-                    .max_h_96()
-                    .object_fit(ObjectFit::ScaleDown),
+            .child({
+                let workspace = self.workspace.clone();
+                let file = location.map(|location| ImageFile::AbsolutePath(location.path));
+                div()
+                    .id(("agent-output-image", image.id()))
+                    .cursor_pointer()
+                    .child(
+                        img(image.clone())
+                            .max_w_96()
+                            .max_h_96()
+                            .object_fit(ObjectFit::ScaleDown),
+                    )
+                    .on_click(move |_, window, cx| {
+                        let mut preview = PreviewImage::from_image(image.clone());
+                        preview.file = file.clone();
+                        open_image_preview(&workspace, preview, window, cx);
+                    })
+            })
+            .into_any_element()
+    }
+
+    /// Thumbnails of a tool call's images, shown while its output is collapsed
+    /// so screenshots don't hide behind the disclosure.
+    fn render_tool_call_image_thumbnails(
+        &self,
+        tool_call: &ToolCall,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let file = tool_call
+            .locations
+            .first()
+            .map(|location| ImageFile::AbsolutePath(location.path.clone()));
+        h_flex()
+            .mt_1()
+            .ml(rems(0.4))
+            .px_3p5()
+            .gap_2()
+            .flex_wrap()
+            .border_l_1()
+            .border_color(self.tool_card_border_color(cx))
+            .children(
+                tool_call
+                    .content()
+                    .iter()
+                    .filter_map(|content| content.image())
+                    .map(|(image, _)| {
+                        let workspace = self.workspace.clone();
+                        let image = image.clone();
+                        let file = file.clone();
+                        render_image_thumbnail(
+                            ("tool-call-image-thumbnail", image.id()),
+                            ImageSource::Image(image.clone()),
+                            None,
+                            move |_, window, cx| {
+                                let mut preview = PreviewImage::from_image(image.clone());
+                                preview.file = file.clone();
+                                open_image_preview(&workspace, preview, window, cx);
+                            },
+                            cx,
+                        )
+                    }),
             )
             .into_any_element()
+    }
+
+    /// Thumbnails for screenshots the agent saved to disk and mentioned by
+    /// path in its reply instead of returning them as image content.
+    fn render_mentioned_images(
+        &self,
+        entry_ix: usize,
+        chunk_ix: usize,
+        content: &acp_thread::MessageContent,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let images = self.code_span_resolver.images().clone();
+        let mut thumbnails = Vec::new();
+        for block in content.blocks() {
+            let Some(markdown) = block.markdown() else {
+                continue;
+            };
+            let source = markdown.read(cx).source();
+            if !source.contains('.') {
+                continue;
+            }
+            for path in images.read(cx).mentioned_image_paths(source).iter() {
+                let Some(location) = images.read(cx).locate(path, cx) else {
+                    continue;
+                };
+                if images.read(cx).has_failed_to_load(&location) {
+                    continue;
+                }
+                let source = AgentImages::image_source(&images, &location);
+                let workspace = self.workspace.clone();
+                let images = images.clone();
+                let title = SharedString::from(path.clone());
+                thumbnails.push(render_image_thumbnail(
+                    SharedString::from(format!(
+                        "mentioned-image-{entry_ix}-{chunk_ix}-{}",
+                        thumbnails.len()
+                    )),
+                    source.clone(),
+                    Some(title.clone()),
+                    move |_, window, cx| {
+                        let preview = PreviewImage {
+                            source: source.clone(),
+                            title: Some(title.clone()),
+                            image: images.read(cx).loaded_image(&location),
+                            file: Some(ImageFile::Location(location.clone())),
+                        };
+                        open_image_preview(&workspace, preview, window, cx);
+                    },
+                    cx,
+                ));
+            }
+        }
+        (!thumbnails.is_empty()).then(|| {
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .children(thumbnails)
+                .into_any_element()
+        })
     }
 
     fn render_subagent_tool_call(

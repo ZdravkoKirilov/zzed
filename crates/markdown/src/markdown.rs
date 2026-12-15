@@ -72,6 +72,7 @@ type CheckboxToggleCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut Ap
 /// Invoked when a mermaid diagram's zoom level changes (via scroll gesture or
 /// the reset button), so a scroll container can keep the diagram anchored.
 pub type MermaidZoomCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type ImageClickCallback = Rc<dyn Fn(ImageSource, SharedString, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy, Default)]
 pub struct BlockQuoteKindColors {
@@ -1887,6 +1888,7 @@ pub struct MarkdownElement {
     on_checkbox_toggle: Option<CheckboxToggleCallback>,
     on_mermaid_zoom: Option<MermaidZoomCallback>,
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
+    on_image_click: Option<ImageClickCallback>,
     show_root_block_markers: bool,
     autoscroll: AutoscrollBehavior,
     /// Test-only hook to observe the laid-out text when this element is
@@ -1914,6 +1916,7 @@ impl MarkdownElement {
             on_checkbox_toggle: None,
             on_mermaid_zoom: None,
             image_resolver: None,
+            on_image_click: None,
             show_root_block_markers: false,
             autoscroll: AutoscrollBehavior::Propagate,
             #[cfg(test)]
@@ -1957,6 +1960,16 @@ impl MarkdownElement {
     #[cfg(test)]
     pub(crate) fn on_render(mut self, callback: impl Fn(RenderedText) + 'static) -> Self {
         self.on_render = Some(Box::new(callback));
+        self
+    }
+
+    /// Called when an image that isn't wrapped in a link is clicked, so the
+    /// host can show it at full size.
+    pub fn on_image_click(
+        mut self,
+        handler: impl Fn(ImageSource, SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_image_click = Some(Rc::new(handler));
         self
     }
 
@@ -2127,6 +2140,14 @@ impl MarkdownElement {
                             });
                         }
                     })
+            } else if !self.style.prevent_mouse_interaction
+                && let Some(on_image_click) = self.on_image_click.clone()
+            {
+                let click_source = source.clone();
+                let click_url = dest_url.clone();
+                wrapper.cursor_pointer().on_click(move |_, window, cx| {
+                    on_image_click(click_source.clone(), click_url.clone(), window, cx);
+                })
             } else {
                 wrapper
             };
