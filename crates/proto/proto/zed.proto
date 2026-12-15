@@ -530,6 +530,8 @@ message Envelope {
 
     // Zzed: fork-only messages use 10000+ so upstream's sequential ids never collide on rebase.
     RefreshGitRepositories refresh_git_repositories = 10000;
+    LoadGitFileBytes load_git_file_bytes = 10001;
+    LoadGitFileBytesResponse load_git_file_bytes_response = 10002;
   }
 
   reserved 87 to 88;

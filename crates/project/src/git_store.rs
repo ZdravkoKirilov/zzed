@@ -377,6 +377,31 @@ async fn load_diff_bases(state: RepositoryState, loads: Vec<DiffBaseLoad>, cx: A
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitFileVersion {
+    Head,
+    Index,
+    WorkingTree,
+}
+
+impl GitFileVersion {
+    fn to_proto(self) -> proto::GitFileVersion {
+        match self {
+            GitFileVersion::Head => proto::GitFileVersion::Head,
+            GitFileVersion::Index => proto::GitFileVersion::Index,
+            GitFileVersion::WorkingTree => proto::GitFileVersion::WorkingTree,
+        }
+    }
+
+    fn from_proto(version: proto::GitFileVersion) -> Self {
+        match version {
+            proto::GitFileVersion::Head => GitFileVersion::Head,
+            proto::GitFileVersion::Index => GitFileVersion::Index,
+            proto::GitFileVersion::WorkingTree => GitFileVersion::WorkingTree,
+        }
+    }
+}
+
 fn decode_git_text(bytes: Vec<u8>) -> Result<String> {
     let text = decode_text(bytes)?.text;
     anyhow::ensure!(
@@ -1248,6 +1273,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_git_diff);
         client.add_entity_request_handler(Self::handle_tree_diff);
         client.add_entity_request_handler(Self::handle_get_blob_content);
+        client.add_entity_request_handler(Self::handle_load_git_file_bytes);
         client.add_entity_request_handler(Self::handle_load_commit_template);
         client.add_entity_request_handler(Self::handle_open_unstaged_diff);
         client.add_entity_request_handler(Self::handle_open_uncommitted_diff);
@@ -4944,6 +4970,24 @@ impl GitStore {
             .context("missing repository")?
             .await?;
         Ok(proto::GetBlobContentResponse { content })
+    }
+
+    async fn handle_load_git_file_bytes(
+        this: Entity<Self>,
+        request: TypedEnvelope<proto::LoadGitFileBytes>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::LoadGitFileBytesResponse> {
+        let repository_id = RepositoryId(request.payload.repository_id);
+        let path = RepoPath::from_proto(&request.payload.path)?;
+        let version = GitFileVersion::from_proto(request.payload.version());
+        let content = this
+            .update(&mut cx, |this, cx| {
+                let repository = this.repositories().get(&repository_id)?;
+                Some(repository.read(cx).load_file_bytes(path, version, cx))
+            })
+            .context("missing repository")?
+            .await?;
+        Ok(proto::LoadGitFileBytesResponse { content })
     }
 
     async fn handle_load_commit_template(
@@ -10657,6 +10701,50 @@ impl Repository {
         })
     }
 
+    /// Raw bytes of one version of a file, for content git diffs can't show as text, such as
+    /// images. `None` when that version doesn't exist, for example HEAD of an added file.
+    pub fn load_file_bytes(
+        &self,
+        path: RepoPath,
+        version: GitFileVersion,
+        cx: &App,
+    ) -> Task<Result<Option<Vec<u8>>>> {
+        let repository_id = self.snapshot.id;
+        let work_directory_abs_path = self.snapshot.work_directory_abs_path.clone();
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let _permit = object_read_limiter.acquire_arc().await;
+            match repository_state.await.map_err(|err| anyhow::anyhow!(err))? {
+                RepositoryState::Local(LocalRepositoryState { backend, fs, .. }) => {
+                    Ok(match version {
+                        GitFileVersion::Head => backend.load_committed_text(path).await,
+                        GitFileVersion::Index => backend.load_index_text(path).await,
+                        GitFileVersion::WorkingTree => {
+                            let abs_path = work_directory_abs_path.join(path.as_std_path());
+                            if fs.is_file(&abs_path).await {
+                                Some(fs.load_bytes(&abs_path).await?)
+                            } else {
+                                None
+                            }
+                        }
+                    })
+                }
+                RepositoryState::Remote(RemoteRepositoryState { client, project_id }) => {
+                    let response = client
+                        .request(proto::LoadGitFileBytes {
+                            project_id: project_id.to_proto(),
+                            repository_id: repository_id.0,
+                            path: path.as_unix_str().to_owned(),
+                            version: version.to_proto() as i32,
+                        })
+                        .await?;
+                    Ok(response.content)
+                }
+            }
+        })
+    }
+
     /// Bypasses the serial git job queue: blobs are content-addressed, so this read
     /// doesn't depend on the status snapshot, and a diff issues one per changed file.
     fn load_blob_content(&self, oid: Oid, cx: &App) -> Task<Result<String>> {
@@ -12566,6 +12654,70 @@ mod tests {
                 "regular file should have a git diff base"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_load_file_bytes_reads_each_version(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(Path::new("/project"), json!({ ".git": {} }))
+            .await;
+        fs.insert_file("/project/logo.png", b"\x89PNG\0working".to_vec())
+            .await;
+        fs.insert_file("/project/added.png", b"\x89PNG\0added".to_vec())
+            .await;
+        fs.set_head_for_repo(
+            Path::new("/project/.git"),
+            &[("logo.png", "\u{89}PNG\0head".into())],
+            "deadbeef",
+        );
+        fs.set_index_for_repo(
+            Path::new("/project/.git"),
+            &[
+                ("logo.png", "\u{89}PNG\0index".into()),
+                ("added.png", "\u{89}PNG\0added".into()),
+            ],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repository = project.read_with(cx, |project, cx| {
+            project.active_repository(cx).expect("repository")
+        });
+
+        let load = |path: &str, version: GitFileVersion, cx: &mut TestAppContext| {
+            repository.read_with(cx, |repository, cx| {
+                repository.load_file_bytes(repo_path(path), version, cx)
+            })
+        };
+
+        assert_eq!(
+            load("logo.png", GitFileVersion::Head, cx).await.unwrap(),
+            Some("\u{89}PNG\0head".as_bytes().to_vec())
+        );
+        assert_eq!(
+            load("logo.png", GitFileVersion::Index, cx).await.unwrap(),
+            Some("\u{89}PNG\0index".as_bytes().to_vec())
+        );
+        assert_eq!(
+            load("logo.png", GitFileVersion::WorkingTree, cx)
+                .await
+                .unwrap(),
+            Some(b"\x89PNG\0working".to_vec())
+        );
+        assert_eq!(
+            load("added.png", GitFileVersion::Head, cx).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            load("deleted.png", GitFileVersion::WorkingTree, cx)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     async fn setup_repository(

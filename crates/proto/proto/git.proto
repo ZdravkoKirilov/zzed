@@ -618,6 +618,23 @@ message GetBlobContentResponse {
   string content = 1;
 }
 
+message LoadGitFileBytes {
+  uint64 project_id = 1;
+  uint64 repository_id = 2;
+  string path = 3;
+  GitFileVersion version = 4;
+}
+
+enum GitFileVersion {
+  GIT_FILE_VERSION_HEAD = 0;
+  GIT_FILE_VERSION_INDEX = 1;
+  GIT_FILE_VERSION_WORKING_TREE = 2;
+}
+
+message LoadGitFileBytesResponse {
+  optional bytes content = 1;
+}
+
 message LoadCommitTemplate {
   uint64 project_id = 1;
   uint64 repository_id = 2;
