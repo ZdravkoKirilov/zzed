@@ -488,8 +488,14 @@ impl ZzedThreadTab {
     /// Handles "Move to Agent Panel" for this tab, which needn't be the active
     /// one when it comes from the tab's right-click menu. Deferred because
     /// closing the tab reads it, and it's mid-update here.
-    fn move_to_panel(tab: Entity<Self>, window: &mut Window, cx: &mut App) {
-        let workspace = tab.read(cx).workspace.clone();
+    /// Takes the workspace rather than reading it from `tab`: the menu action
+    /// arrives while the tab is being updated, and reading it then panics.
+    fn move_to_panel(
+        workspace: WeakEntity<Workspace>,
+        tab: Entity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         window.defer(cx, move |window, cx| {
             workspace
                 .update(cx, |workspace, cx| {
@@ -513,8 +519,8 @@ impl Render for ZzedThreadTab {
         div()
             .key_context("ZzedThreadTab")
             .on_action(cx.listener(Self::start_renaming))
-            .on_action(cx.listener(|_, _: &MoveThreadToPanel, window, cx| {
-                Self::move_to_panel(cx.entity(), window, cx)
+            .on_action(cx.listener(|this, _: &MoveThreadToPanel, window, cx| {
+                Self::move_to_panel(this.workspace.clone(), cx.entity(), window, cx)
             }))
             .size_full()
             .bg(cx.theme().colors().panel_background)
@@ -531,6 +537,7 @@ impl Item for ZzedThreadTab {
 
     fn tab_content(&self, params: TabContentParams, _window: &Window, cx: &App) -> AnyElement {
         let self_handle = self.self_handle.clone();
+        let workspace = self.workspace.clone();
         div()
             .relative()
             // An inactive tab's content isn't rendered, so the tab itself
@@ -548,7 +555,7 @@ impl Item for ZzedThreadTab {
             })
             .on_action(move |_: &MoveThreadToPanel, window, cx| {
                 if let Some(tab) = self_handle.upgrade() {
-                    Self::move_to_panel(tab, window, cx);
+                    Self::move_to_panel(workspace.clone(), tab, window, cx);
                 }
             })
             .child(
