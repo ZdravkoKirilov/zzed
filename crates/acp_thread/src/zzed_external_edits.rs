@@ -23,14 +23,30 @@ use crate::{
 };
 use agent_client_protocol::v2::schema as acp_v2;
 use collections::HashMap;
-use gpui::{Context, Entity};
-use language::Buffer;
-use std::path::{Path, PathBuf};
+use gpui::{Context, Entity, Subscription, Task};
+use language::{Buffer, BufferEvent};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// How long to keep crediting a file to the agent while waiting for a write that the agent
+/// reported before it reached the disk.
+const LATE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The files that running tool calls are editing.
 #[derive(Default)]
 pub(crate) struct ExternalEdits {
     calls: HashMap<acp_v2::ToolCallId, HashMap<PathBuf, FileState>>,
+    /// Files whose agent write hadn't reached the buffer when the tool call finished.
+    /// Ends on the buffer's next reload from disk, or after [`LATE_WRITE_TIMEOUT`].
+    late_writes: HashMap<PathBuf, LateWrite>,
+}
+
+struct LateWrite {
+    buffer: Entity<Buffer>,
+    _reloaded: Subscription,
+    _timeout: Task<()>,
 }
 
 enum FileState {
@@ -217,6 +233,23 @@ impl AcpThread {
             base = changed.then_some(undone_text);
         }
         let Some(base) = base else {
+            // The agent reported the edit before its write reached the file: the buffer still
+            // holds the old text. Keep crediting the buffer to the agent until the file
+            // watcher reloads it.
+            let raw_pair = raw_input_pair(call.raw_input.as_ref(), path);
+            let write_pending = raw_pair
+                .iter()
+                .map(|(old, new)| (old.as_str(), new.as_str()))
+                .chain(
+                    pairs
+                        .iter()
+                        .map(|(old, new)| (old.as_deref().unwrap_or_default(), new.as_str())),
+                )
+                .any(|(old, new)| write_not_landed(&text, old, new));
+            if write_pending {
+                self.zzed_await_late_write(path.clone(), buffer, cx);
+                return;
+            }
             if !pairs.is_empty() {
                 let details = pairs
                     .iter()
@@ -241,6 +274,62 @@ impl AcpThread {
             log.set_external_agent_edit_base(buffer, &base, cx)
         });
     }
+}
+
+impl AcpThread {
+    fn zzed_await_late_write(
+        &mut self,
+        path: PathBuf,
+        buffer: Entity<Buffer>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.zzed_external_edits.late_writes.contains_key(&path) {
+            return;
+        }
+        self.action_log.update(cx, |log, cx| {
+            log.begin_external_agent_edit(buffer.clone(), cx)
+        });
+        let reloaded = cx.subscribe(&buffer, {
+            let path = path.clone();
+            move |this, _, event, cx| {
+                if matches!(event, BufferEvent::Reloaded) {
+                    this.zzed_end_late_write(&path, cx);
+                }
+            }
+        });
+        let timeout = cx.spawn({
+            let path = path.clone();
+            async move |this, cx| {
+                cx.background_executor().timer(LATE_WRITE_TIMEOUT).await;
+                this.update(cx, |this, cx| this.zzed_end_late_write(&path, cx))
+                    .ok();
+            }
+        });
+        self.zzed_external_edits.late_writes.insert(
+            path,
+            LateWrite {
+                buffer,
+                _reloaded: reloaded,
+                _timeout: timeout,
+            },
+        );
+    }
+
+    fn zzed_end_late_write(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(late_write) = self.zzed_external_edits.late_writes.remove(path) else {
+            return;
+        };
+        self.action_log.update(cx, |log, cx| {
+            log.end_external_agent_edit(late_write.buffer, cx)
+        });
+    }
+}
+
+/// Whether `text` still holds the text from before the edit: its old snippet is there
+/// and its new one isn't.
+fn write_not_landed(text: &str, old: &str, new: &str) -> bool {
+    let (old, new) = (old.trim_end(), new.trim_end());
+    !old.is_empty() && old != new && text.contains(old) && !text.contains(new)
 }
 
 /// The files a tool call edits, or nothing if it doesn't look like an edit.
@@ -354,6 +443,18 @@ mod tests {
         assert_eq!(raw_input_pair(Some(&claude_code), Path::new("/repo/other.rs")), None);
         assert_eq!(raw_input_pair(Some(&serde_json::json!({"path": "/repo/src/main.rs"})), path), None);
         assert_eq!(raw_input_pair(None, path), None);
+    }
+
+    #[test]
+    fn write_not_landed_detects_a_buffer_still_holding_the_old_text() {
+        let old = "pub mod agent_registry_store;";
+        let new = "// test comment\npub mod agent_registry_store;";
+        let before = "pub mod agent_registry_store;\npub mod other;\n";
+        let after = "// test comment\npub mod agent_registry_store;\npub mod other;\n";
+        assert!(write_not_landed(before, old, new));
+        assert!(!write_not_landed(after, old, new));
+        assert!(!write_not_landed("unrelated\n", old, new));
+        assert!(!write_not_landed(before, "", new));
     }
 
     #[test]
