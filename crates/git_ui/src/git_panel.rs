@@ -96,10 +96,10 @@ use strum::{IntoEnumIterator, VariantNames};
 use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{
-    ButtonLike, Checkbox, Chip, ContextMenu, ContextMenuEntry, Divider, DocumentationSide,
-    ElevationIndex, IndentGuideColors, KeyBinding, PopoverMenu, PopoverMenuHandle,
-    ProjectEmptyState, ScrollAxes, Scrollbars, SplitButton, Tab, TintColor, Tooltip, WithScrollbar,
-    prelude::*,
+    ButtonLike, Checkbox, Chip, CommonAnimationExt, ContextMenu, ContextMenuEntry, Divider,
+    DocumentationSide, ElevationIndex, IndentGuideColors, KeyBinding, PopoverMenu,
+    PopoverMenuHandle, ProjectEmptyState, ScrollAxes, Scrollbars, SplitButton, Tab, TintColor,
+    Tooltip, WithScrollbar, prelude::*,
 };
 use util::paths::PathStyle;
 use util::{ResultExt, TryFutureExt, markdown::MarkdownInlineCode, maybe, rel_path::RelPath};
@@ -1307,6 +1307,7 @@ pub struct GitPanel {
     conflicted_staged_count: usize,
     add_coauthors: bool,
     generate_commit_message_task: Option<Task<Option<()>>>,
+    refreshing: bool,
     entries: Vec<GitListEntry>,
     collapsed_sections: HashSet<Section>,
     view_mode: GitPanelViewMode,
@@ -1756,6 +1757,7 @@ impl GitPanel {
                 conflicted_staged_count: 0,
                 add_coauthors: true,
                 generate_commit_message_task: None,
+                refreshing: false,
                 entries: Vec::new(),
                 collapsed_sections: HashSet::default(),
                 view_mode: GitPanelViewMode::from_settings(cx),
@@ -6934,6 +6936,50 @@ impl GitPanel {
         path + file_name + depth * 2
     }
 
+    fn render_refresh_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.refreshing {
+            return h_flex()
+                .size_5()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::RotateCw)
+                        .size(IconSize::Small)
+                        .color(Color::Muted)
+                        .with_rotate_animation(1),
+                )
+                .into_any_element();
+        }
+        IconButton::new("refresh-git-status", IconName::RotateCw)
+            .icon_size(IconSize::Small)
+            .tooltip(|_window, cx| Tooltip::for_action("Refresh Git Status", &git::Refresh, cx))
+            .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx)))
+            .into_any_element()
+    }
+
+    /// Runs `git::Refresh`'s rescan from the panel, spinning the button until it's done.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refreshing {
+            return;
+        }
+        self.refreshing = true;
+        cx.notify();
+        let git_store = self.project.read(cx).git_store().clone();
+        let refresh = git_store.update(cx, |git_store, cx| git_store.refresh_repositories(cx));
+        // Keep the spinner up long enough to be seen when the rescan is instant.
+        let min_spin = cx.background_executor().timer(Duration::from_millis(400));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = refresh.await;
+            min_spin.await;
+            this.update(cx, |this, cx| {
+                this.refreshing = false;
+                cx.notify();
+            })
+            .ok();
+            result
+        })
+        .detach_and_notify_err(self.workspace.clone(), window, cx);
+    }
+
     fn render_view_options_menu(&self, id: impl Into<ElementId>) -> impl IntoElement {
         let focus_handle = self.focus_handle.clone();
         // The branch list has a single section, so grouping doesn't apply.
@@ -7423,16 +7469,7 @@ impl GitPanel {
                 .child(
                     h_flex()
                         .gap_1()
-                        .child(
-                            IconButton::new("refresh-git-status", IconName::RotateCw)
-                                .icon_size(IconSize::Small)
-                                .tooltip(|_window, cx| {
-                                    Tooltip::for_action("Refresh Git Status", &git::Refresh, cx)
-                                })
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(git::Refresh.boxed_clone(), cx)
-                                }),
-                        )
+                        .child(self.render_refresh_button(cx))
                         .child(self.render_view_options_menu("view_options_menu"))
                         .when(!is_branch_mode, |this| {
                             this.child(self.render_git_changes_actions_button(cx))

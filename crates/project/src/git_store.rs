@@ -1299,9 +1299,24 @@ impl GitStore {
     /// waiting for a file-system event. On a remote project the host rescans.
     pub fn refresh_repositories(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         match &self.state {
-            GitStoreState::Local { .. } => {
-                self.rescan_repositories(cx);
-                Task::ready(Ok(()))
+            GitStoreState::Local { downstream, .. } => {
+                let updates_tx = downstream
+                    .as_ref()
+                    .map(|downstream| downstream.updates_tx.clone());
+                let scans = self
+                    .repositories
+                    .values()
+                    .map(|repository| {
+                        repository
+                            .update(cx, |repository, cx| repository.scan(updates_tx.clone(), cx))
+                    })
+                    .collect::<Vec<_>>();
+                cx.background_spawn(async move {
+                    for scan in scans {
+                        scan.await.context("git scan was canceled")??;
+                    }
+                    Ok(())
+                })
             }
             GitStoreState::Remote {
                 upstream_client,
@@ -10369,8 +10384,17 @@ impl Repository {
         updates_tx: Option<mpsc::UnboundedSender<DownstreamUpdate>>,
         cx: &mut Context<Self>,
     ) {
+        let _ = self.scan(updates_tx, cx);
+    }
+
+    /// Like `schedule_scan`, but returns a receiver that resolves once the scan finishes.
+    fn scan(
+        &mut self,
+        updates_tx: Option<mpsc::UnboundedSender<DownstreamUpdate>>,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<()>> {
         let this = cx.weak_entity();
-        let _ = self.send_keyed_job(
+        self.send_keyed_job(
             "schedule_scan",
             Some(GitJobKey::ReloadGitState),
             None,
@@ -10394,7 +10418,7 @@ impl Repository {
                 }
                 Ok(())
             },
-        );
+        )
     }
 
     fn spawn_local_git_worker(
