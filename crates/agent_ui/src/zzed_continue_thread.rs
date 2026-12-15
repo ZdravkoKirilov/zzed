@@ -439,18 +439,15 @@ fn continuation_blocks(
 }
 
 /// The summary goes in as plain text, so it can be read and edited before
-/// sending. The thread is only linked: a link chip doesn't carry the
-/// transcript, so it isn't sent twice.
+/// sending. The earlier thread is named in plain text too: a chip would look
+/// like one that carries the transcript, and the summary already stands in
+/// for it.
 fn summary_blocks(source: &ContinueSource, summary: String) -> Vec<acp::ContentBlock> {
-    let link = thread_reference_link(source.session_id.clone(), source.title.clone());
-    vec![
-        acp::ContentBlock::Text(acp::TextContent::new("Continue from ".to_string())),
-        acp::ContentBlock::ResourceLink(acp::ResourceLink::new(source.title.to_string(), link)),
-        acp::ContentBlock::Text(acp::TextContent::new(format!(
-            ". Handoff summary:\n\n{}\n",
-            summary.trim()
-        ))),
-    ]
+    vec![acp::ContentBlock::Text(acp::TextContent::new(format!(
+        "Continue from the earlier thread \"{}\". Handoff summary:\n\n{}\n",
+        source.title,
+        summary.trim()
+    )))]
 }
 
 async fn summarize(
