@@ -468,6 +468,11 @@ pub trait PromptCompletionProviderDelegate: Send + Sync + 'static {
 
     fn run_local_command(&self, _command: PromptLocalCommand, _cx: &mut App) {}
 
+    /// Zzed: the thread this editor belongs to, which the @ menu doesn't offer.
+    fn zzed_own_session(&self, _cx: &App) -> Option<acp::SessionId> {
+        None
+    }
+
     fn confirm_command(&self, cx: &mut App);
 
     /// Called once each time the user opens slash-command autocomplete
@@ -1126,7 +1131,9 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             }
 
             Some(PromptContextType::Thread) => {
-                let sessions = collect_session_matches(workspace.read(cx).project(), cx);
+                let own_session = self.source.zzed_own_session(cx);
+                let sessions =
+                    collect_session_matches(workspace.read(cx).project(), own_session, cx);
                 if !sessions.is_empty() {
                     let search_task =
                         filter_sessions_by_query(query, cancellation_flag, sessions, cx);
@@ -1283,22 +1290,13 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
     ) -> Task<Vec<Match>> {
         let mut recent = Vec::with_capacity(6);
 
-        let mut mentions = self
+        let mentions = self
             .mention_set
             .read_with(cx, |store, _cx| store.mentions());
         let workspace = workspace.read(cx);
         let project = workspace.project().read(cx);
         let include_root_name = workspace.visible_worktrees(cx).count() > 1;
 
-        if let Some(agent_panel) = workspace.panel::<AgentPanel>(cx)
-            && let Some(thread) = agent_panel.read(cx).active_agent_thread(cx)
-            && let Some(title) = thread.read(cx).title()
-        {
-            mentions.insert(MentionUri::Thread {
-                id: thread.read(cx).session_id().clone(),
-                name: title.to_string(),
-            });
-        }
 
         recent.extend(
             workspace
@@ -1340,7 +1338,8 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             return Task::ready(recent);
         }
 
-        let sessions = collect_session_matches(workspace.project(), cx);
+        let own_session = self.source.zzed_own_session(cx);
+        let sessions = collect_session_matches(workspace.project(), own_session, cx);
         const RECENT_COUNT: usize = 2;
         recent.extend(
             sessions
@@ -2433,9 +2432,13 @@ pub(crate) fn search_symbols(
     })
 }
 
-// Zzed: every agent's threads, not just the native agent's. Mentioning one
-// sends its condensed transcript (see `zzed_thread_reference`).
-fn collect_session_matches(project: &Entity<Project>, cx: &App) -> Vec<SessionMatch> {
+// Zzed: every agent's threads in this project, not just the native agent's.
+// Mentioning one sends its condensed transcript (see `zzed_thread_reference`).
+fn collect_session_matches(
+    project: &Entity<Project>,
+    own_session: Option<acp::SessionId>,
+    cx: &App,
+) -> Vec<SessionMatch> {
     let Some(store) = ThreadMetadataStore::try_global(cx) else {
         return Vec::new();
     };
@@ -2443,7 +2446,12 @@ fn collect_session_matches(project: &Entity<Project>, cx: &App) -> Vec<SessionMa
     let mut entries: Vec<&ThreadMetadata> = store
         .read(cx)
         .entries()
-        .filter(|metadata| !metadata.archived && metadata.session_id.is_some())
+        .filter(|metadata| {
+            !metadata.archived
+                && metadata.session_id.is_some()
+                && metadata.session_id != own_session
+                && crate::zzed_thread_reference::thread_belongs_to_project(metadata, project, cx)
+        })
         .collect();
     entries.sort_by_key(|metadata| Reverse(metadata.updated_at));
     entries

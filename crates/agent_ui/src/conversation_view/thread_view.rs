@@ -1103,6 +1103,7 @@ impl ThreadView {
                 window,
                 cx,
             );
+            editor.set_zzed_own_session(session_id.clone());
             let content_blocks = if let Some(content) = initial_content {
                 match content {
                     AgentInitialContent::ThreadSummary { session_id, title } => {

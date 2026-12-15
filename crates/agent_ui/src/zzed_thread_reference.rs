@@ -4,6 +4,7 @@
 //! resolves these only for Zed Agent threads, through a model-written summary.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use acp_thread::{AcpThread, MentionUri, zzed_live_thread};
 use agent::ThreadStore;
@@ -18,13 +19,14 @@ use gpui::{
 };
 use multi_buffer::MultiBuffer;
 use project::Project;
+use futures::FutureExt as _;
 use util::ResultExt as _;
 use workspace::Workspace;
 
 use crate::Agent;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::mention_set::Mention;
-use crate::thread_metadata_store::ThreadMetadataStore;
+use crate::thread_metadata_store::{ThreadMetadata, ThreadMetadataStore};
 
 /// The agent panels' connection stores by project, so a reference to a thread
 /// that isn't open can be loaded through its agent's connection.
@@ -72,16 +74,24 @@ pub(crate) fn thread_transcript(
     project: &WeakEntity<Project>,
     cx: &mut App,
 ) -> Option<Task<String>> {
+    let project = project.upgrade()?;
+    let metadata = ThreadMetadataStore::try_global(cx)
+        .and_then(|store| store.read(cx).entry_by_session(session_id).cloned());
+    if let Some(metadata) = &metadata
+        && !thread_belongs_to_project(metadata, &project, cx)
+    {
+        return Some(Task::ready(format!(
+            "[Thread \"{}\" belongs to another project and was not included]",
+            metadata.display_title()
+        )));
+    }
+
     if let Some(thread) = zzed_live_thread(session_id, cx) {
         let content = thread.read(cx).zzed_condensed_transcript(cx);
         return Some(Task::ready(content));
     }
 
-    let metadata = ThreadMetadataStore::try_global(cx)?
-        .read(cx)
-        .entry_by_session(session_id)?
-        .clone();
-    let project = project.upgrade()?;
+    let metadata = metadata?;
     let store = cx
         .try_global::<ConnectionStores>()?
         .0
@@ -98,8 +108,9 @@ pub(crate) fn thread_transcript(
     });
     let session_id = session_id.clone();
     let work_dirs = metadata.folder_paths().clone();
+    let timeout = cx.background_executor().timer(LOAD_TIMEOUT);
     Some(cx.spawn(async move |cx| {
-        let loaded = load_transcript(
+        let load = load_transcript(
             connection,
             session_id,
             project,
@@ -107,7 +118,15 @@ pub(crate) fn thread_transcript(
             title.clone(),
             cx,
         )
-        .await;
+        .fuse();
+        futures::pin_mut!(load);
+        let loaded = futures::select_biased! {
+            loaded = load => loaded,
+            _ = timeout.fuse() => Err(anyhow::anyhow!(
+                "the agent didn't load it within {} seconds",
+                LOAD_TIMEOUT.as_secs()
+            )),
+        };
         match loaded {
             Ok(content) => content,
             Err(error) => {
@@ -116,6 +135,25 @@ pub(crate) fn thread_transcript(
             }
         }
     }))
+}
+
+// Loading a thread that isn't open starts its agent and replays the session,
+// which can stall indefinitely (agent not installed, SSH host unreachable), and
+// the message can't be sent until every mention resolves.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Whether a thread was started in `project` (or one of its linked git
+/// worktrees) on the same machine. Threads of other projects are neither
+/// listed nor loaded, since their agent and files live elsewhere.
+pub(crate) fn thread_belongs_to_project(
+    metadata: &ThreadMetadata,
+    project: &Entity<Project>,
+    cx: &App,
+) -> bool {
+    let key = project.read(cx).project_group_key(cx);
+    metadata.matches_remote_connection(key.host())
+        && (metadata.main_worktree_paths() == key.path_list()
+            || metadata.folder_paths() == key.path_list())
 }
 
 async fn load_transcript(

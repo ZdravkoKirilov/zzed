@@ -194,6 +194,14 @@ impl PromptCompletionProviderDelegate for MessageEditorCompletionDelegate {
         self.local_commands.read().clone()
     }
 
+    fn zzed_own_session(&self, cx: &App) -> Option<acp_v2::SessionId> {
+        self.message_editor
+            .upgrade()?
+            .read(cx)
+            .zzed_own_session
+            .clone()
+    }
+
     fn run_local_command(&self, command: PromptLocalCommand, cx: &mut App) {
         self.message_editor
             .update(cx, |_this, cx| {
@@ -229,6 +237,8 @@ pub struct MessageEditor {
     local_commands: SharedLocalCommands,
     agent_id: AgentId,
     thread_store: Option<Entity<ThreadStore>>,
+    /// Zzed: the thread this editor writes to, left out of the @ thread list.
+    zzed_own_session: Option<acp_v2::SessionId>,
     _subscriptions: Vec<Subscription>,
     _parse_slash_command_task: Task<()>,
 }
@@ -653,9 +663,14 @@ impl MessageEditor {
             local_commands,
             agent_id,
             thread_store,
+            zzed_own_session: None,
             _subscriptions: subscriptions,
             _parse_slash_command_task: Task::ready(()),
         }
+    }
+
+    pub fn set_zzed_own_session(&mut self, session_id: acp_v2::SessionId) {
+        self.zzed_own_session = Some(session_id);
     }
 
     pub fn set_local_commands(&self, commands: Vec<PromptLocalCommand>) {
