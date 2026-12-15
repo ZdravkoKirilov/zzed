@@ -264,6 +264,23 @@
     },
   },
   {
+    // Zzed: "Reply to selection" box under a selection in an agent reply.
+    "context": "AgentQuoteReplyEditor > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+    },
+  },
+  {
+    // Zzed: reply to the text selected in an agent reply.
+    "context": "AcpThread > Markdown",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-'": "agent::ReplyToSelection",
+    },
+  },
+  {
     "context": "AgentFeedbackMessageEditor > Editor",
     "use_key_equivalents": true,
     "bindings": {

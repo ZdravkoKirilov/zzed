@@ -524,6 +524,9 @@ pub struct Markdown {
     context_menu_link: Option<SharedString>,
     context_menu_selected_text: Option<SharedString>,
     context_menu_selected_markdown: Option<SharedString>,
+    /// Zzed: where to show the "Reply" popover for the current selection,
+    /// relative to the top-left corner of the markdown element.
+    selection_popover_anchor: Option<Point<Pixels>>,
     search_highlights: Rc<[Range<usize>]>,
     active_search_highlight: Option<usize>,
 }
@@ -740,6 +743,7 @@ impl Markdown {
             context_menu_link: None,
             context_menu_selected_text: None,
             context_menu_selected_markdown: None,
+            selection_popover_anchor: None,
             search_highlights: Rc::default(),
             active_search_highlight: None,
         };
@@ -1117,6 +1121,35 @@ impl Markdown {
 
     pub fn has_selection(&self) -> bool {
         self.selection.end > self.selection.start
+    }
+
+    /// Zzed: the selected part of the source, rebalanced so it is valid
+    /// markdown on its own (e.g. a half-selected `**bold**` gets closed).
+    pub fn selected_markdown(&self) -> Option<String> {
+        if self.selection.end <= self.selection.start {
+            return None;
+        }
+        Some(
+            self.parsed_markdown
+                .rebalanced_markdown_for_selection(self.selection.start..self.selection.end),
+        )
+    }
+
+    /// Zzed: where a selection action popover should be shown, relative to the
+    /// markdown element's origin. Only returns a value once the mouse button is
+    /// released, so the popover doesn't flicker while dragging.
+    pub fn selection_popover_anchor(&self) -> Option<Point<Pixels>> {
+        if self.selection.pending || self.selection.end <= self.selection.start {
+            return None;
+        }
+        self.selection_popover_anchor
+    }
+
+    /// Zzed: clears the current selection.
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selection = Selection::default();
+        self.selection_popover_anchor = None;
+        cx.notify();
     }
 
     pub fn selected_source(&self) -> Option<&str> {
@@ -2582,6 +2615,7 @@ impl MarkdownElement {
         });
         self.on_mouse_event(window, cx, {
             let rendered_text = rendered_text.clone();
+            let element_origin = hitbox.bounds.origin;
             move |markdown, event: &MouseUpEvent, phase, window, cx| {
                 if phase.bubble() {
                     let source_index = rendered_text.source_index_for_position(event.position).ok();
@@ -2608,6 +2642,16 @@ impl MarkdownElement {
                     }
                 } else if markdown.selection.pending {
                     markdown.selection.pending = false;
+                    // Zzed: remember where the selection ends so the agent panel
+                    // can show a "Reply" popover right below it.
+                    markdown.selection_popover_anchor = rendered_text
+                        .bounds_for_source_range(
+                            markdown.selection.start..markdown.selection.end,
+                        )
+                        .last()
+                        .map(|bounds| {
+                            point(bounds.left(), bounds.bottom()) - element_origin
+                        });
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     {
                         let text = rendered_text

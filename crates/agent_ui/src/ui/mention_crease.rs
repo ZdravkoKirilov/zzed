@@ -27,6 +27,8 @@ pub struct MentionCrease {
     is_loading: bool,
     tooltip: Option<SharedString>,
     image_preview: Option<Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>>,
+    /// Zzed: when set, the chip shows a small "x" button that calls this.
+    on_remove: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
 }
 
 impl MentionCrease {
@@ -49,6 +51,7 @@ impl MentionCrease {
             is_loading: false,
             tooltip: None,
             image_preview: None,
+            on_remove: None,
         }
     }
 
@@ -77,6 +80,12 @@ impl MentionCrease {
         self
     }
 
+    /// Zzed: show a remove ("x") button on the chip.
+    pub fn on_remove(mut self, on_remove: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_remove = Some(Box::new(on_remove));
+        self
+    }
+
     pub fn image_preview(
         mut self,
         builder: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
@@ -94,6 +103,7 @@ impl RenderOnce for MentionCrease {
         let is_loading = self.is_loading;
         let tooltip = self.tooltip;
         let image_preview = self.image_preview;
+        let on_remove = self.on_remove;
 
         let button_height = DefiniteLength::Absolute(AbsoluteLength::Pixels(
             px(window.line_height().into()) - px(1.),
@@ -125,6 +135,18 @@ impl RenderOnce for MentionCrease {
                             .color(Color::Muted),
                     )
                     .child(self.label.clone())
+                    .when_some(on_remove, |this, on_remove| {
+                        this.child(
+                            IconButton::new("remove-chip", IconName::Close)
+                                .icon_size(IconSize::XSmall)
+                                .icon_color(Color::Muted)
+                                .tooltip(Tooltip::text("Remove"))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_remove(window, cx)
+                                }),
+                        )
+                    })
                     .map(|this| {
                         if is_loading {
                             this.with_animation(

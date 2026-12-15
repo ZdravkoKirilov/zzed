@@ -35,6 +35,7 @@ pub mod thread_worktree_archive;
 pub mod threads_archive_view;
 mod ui;
 mod unicode_confusables;
+mod zzed_quote;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -399,6 +400,8 @@ actions!(
         ImportThreadsFromOtherChannels,
         /// Starts a new terminal thread.
         NewTerminalThread,
+        /// Zzed: opens the "Reply" box for the text selected in an agent reply.
+        ReplyToSelection,
     ]
 );
 

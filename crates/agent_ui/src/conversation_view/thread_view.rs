@@ -50,6 +50,9 @@ use ui::{
     SplitButton, SplitButtonStyle, Tab, ToggleState,
 };
 use url::Url;
+// Zzed: used by "Reply to selection".
+use crate::ReplyToSelection;
+use gpui::{EntityId, MouseButton, MouseDownEvent, Pixels, deferred, px};
 use util::markdown::source_position_from_fragment;
 use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME};
 
@@ -730,6 +733,20 @@ impl PermissionSelection {
     }
 }
 
+/// Zzed: state of the small "Reply" box shown under a selection in an agent
+/// reply. See `crate::zzed_quote` for what happens on Enter.
+struct QuoteReply {
+    /// Which markdown block (one paragraph group of an agent reply) it belongs to.
+    markdown_id: EntityId,
+    /// Where to draw the box, relative to that markdown block.
+    anchor: gpui::Point<Pixels>,
+    /// The selected text, as markdown.
+    quote: String,
+    /// Single-line editor for the optional comment.
+    editor: Entity<Editor>,
+    _blur_subscription: Subscription,
+}
+
 pub struct ThreadView {
     pub(crate) root_thread_id: ThreadId,
     pub session_id: acp_v2::SessionId,
@@ -757,6 +774,8 @@ pub struct ThreadView {
     pub token_limit_callout_dismissed: bool,
     pub last_token_limit_telemetry: Option<acp_thread::TokenUsageRatio>,
     thread_feedback: ThreadFeedbackState,
+    /// Zzed: the open "Reply to selection" box, if any.
+    quote_reply: Option<QuoteReply>,
     pub list_state: ListState,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
@@ -1311,6 +1330,7 @@ impl ThreadView {
             token_limit_callout_dismissed: false,
             last_token_limit_telemetry: None,
             thread_feedback: Default::default(),
+            quote_reply: None,
             expanded_tool_call_raw_inputs: HashSet::default(),
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
@@ -8248,6 +8268,171 @@ impl ThreadView {
             )
     }
 
+    // ---- Zzed: "Reply to selection" -------------------------------------
+
+    /// Draws either the "Reply" button under a fresh selection, or the
+    /// comment box once the button was clicked.
+    fn render_quote_reply_overlay(
+        &self,
+        markdown: &Entity<Markdown>,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if let Some(reply) = self
+            .quote_reply
+            .as_ref()
+            .filter(|reply| reply.markdown_id == markdown.entity_id())
+        {
+            return Some(self.render_quote_reply_box(reply, cx));
+        }
+
+        let anchor = markdown.read(cx).selection_popover_anchor()?;
+        let quote = markdown.read(cx).selected_markdown()?;
+        let markdown_id = markdown.entity_id();
+
+        let button = h_flex()
+            .id("reply-to-selection")
+            .elevation_2(cx)
+            .px_1p5()
+            .py_0p5()
+            .gap_1()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .child(
+                Icon::new(IconName::Quote)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(Label::new("Reply").size(LabelSize::Small))
+            // Mouse *down*, not click: pressing the mouse clears the markdown
+            // selection, which hides this button before a click could finish.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_quote_reply(markdown_id, anchor, quote.clone(), window, cx);
+                }),
+            );
+
+        Some(Self::position_quote_overlay(anchor, button.into_any_element()))
+    }
+
+    fn render_quote_reply_box(&self, reply: &QuoteReply, cx: &Context<Self>) -> AnyElement {
+        let box_element = h_flex()
+            .key_context("AgentQuoteReplyEditor")
+            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
+                this.dismiss_quote_reply(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                this.confirm_quote_reply(window, cx);
+            }))
+            .w(px(360.))
+            .elevation_2(cx)
+            .p_1p5()
+            .gap_1p5()
+            .child(
+                Icon::new(IconName::Quote)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(div().flex_1().min_w_0().child(reply.editor.clone()))
+            .child(
+                IconButton::new("submit-quote-reply", IconName::Return)
+                    .icon_size(IconSize::XSmall)
+                    .shape(ui::IconButtonShape::Square)
+                    .tooltip(Tooltip::text("Add quote to message"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.confirm_quote_reply(window, cx);
+                    })),
+            );
+
+        Self::position_quote_overlay(reply.anchor, box_element.into_any_element())
+    }
+
+    /// Places `element` just below `anchor`, painted above the rest of the thread.
+    fn position_quote_overlay(anchor: gpui::Point<Pixels>, element: AnyElement) -> AnyElement {
+        deferred(
+            div()
+                .absolute()
+                .left(anchor.x)
+                .top(anchor.y + px(4.))
+                .occlude()
+                .child(element),
+        )
+        .with_priority(1)
+        .into_any_element()
+    }
+
+    fn reply_to_markdown_selection(
+        &mut self,
+        markdown: &Entity<Markdown>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(quote) = markdown.read(cx).selected_markdown() else {
+            return;
+        };
+        let anchor = markdown
+            .read(cx)
+            .selection_popover_anchor()
+            .unwrap_or_default();
+        self.open_quote_reply(markdown.entity_id(), anchor, quote, window, cx);
+    }
+
+    fn open_quote_reply(
+        &mut self,
+        markdown_id: EntityId,
+        anchor: gpui::Point<Pixels>,
+        quote: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Add a comment (optional), then Enter", window, cx);
+            editor
+        });
+        let blur_subscription = cx.subscribe_in(
+            &editor,
+            window,
+            |this, _editor, event: &EditorEvent, _window, cx| {
+                if matches!(event, EditorEvent::Blurred) {
+                    this.quote_reply = None;
+                    cx.notify();
+                }
+            },
+        );
+        window.focus(&editor.focus_handle(cx), cx);
+        self.quote_reply = Some(QuoteReply {
+            markdown_id,
+            anchor,
+            quote,
+            editor,
+            _blur_subscription: blur_subscription,
+        });
+        cx.notify();
+    }
+
+    fn confirm_quote_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reply) = self.quote_reply.take() else {
+            return;
+        };
+        let comment = reply.editor.read(cx).text(cx);
+        self.message_editor.update(cx, |message_editor, cx| {
+            message_editor.insert_quote_chip(&reply.quote, &comment, window, cx);
+        });
+        self.message_editor.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn dismiss_quote_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quote_reply.take().is_some() {
+            self.message_editor.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    // ---- end Zzed ----------------------------------------------------------
+
     /// A turn ends when no further assistant output (message or tool call)
     /// follows before the next user message, and it's finalized once a user
     /// message follows it.
@@ -8976,17 +9161,28 @@ impl ThreadView {
                     let content = self.render_output_content_block(
                         entry_ix, block_ix, block, None, false, window, cx,
                     );
+                    let markdown = block.markdown().cloned();
                     div()
                         .id(("message-content-block", block_ix))
+                        .relative()
                         .debug_selector(move || {
                             format!("message-content-{entry_ix}-{chunk_ix}-{block_ix}")
                         })
                         .child(self.render_message_context_menu(
                             entry_ix,
-                            block.markdown().cloned(),
+                            markdown.clone(),
                             content,
                             cx,
                         ))
+                        .when_some(markdown, |this, markdown| {
+                            this.on_action(cx.listener({
+                                let markdown = markdown.clone();
+                                move |this, _: &ReplyToSelection, window, cx| {
+                                    this.reply_to_markdown_selection(&markdown, window, cx);
+                                }
+                            }))
+                            .children(self.render_quote_reply_overlay(&markdown, cx))
+                        })
                 }),
         )
     }
@@ -9114,6 +9310,7 @@ impl ThreadView {
                 let entity = entity.clone();
                 let workspace = workspace.clone();
                 let markdown = markdown.clone();
+                let markdown_entity = markdown.clone();
 
                 ContextMenu::build(window, cx, move |menu, _, cx| {
                     let this = entity.read(cx);
@@ -9190,6 +9387,34 @@ impl ThreadView {
                                 ));
                             })
                         })
+                        .when_some(
+                            markdown_entity.clone().zip(selected_markdown.clone()),
+                            |menu, (markdown_entity, selected_markdown)| {
+                                // Zzed: quote the selection into the message editor.
+                                let entity = entity.clone();
+                                menu.entry(
+                                    "Reply to Selection",
+                                    Some(Box::new(ReplyToSelection)),
+                                    move |window, cx| {
+                                        let anchor = markdown_entity
+                                            .read(cx)
+                                            .selection_popover_anchor()
+                                            .unwrap_or_default();
+                                        let quote = selected_markdown.to_string();
+                                        let markdown_id = markdown_entity.entity_id();
+                                        entity.update(cx, |this, cx| {
+                                            this.open_quote_reply(
+                                                markdown_id,
+                                                anchor,
+                                                quote,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                )
+                            },
+                        )
                         .when_some(selected_markdown, |menu, selected_markdown| {
                             menu.entry(
                                 "Copy as Markdown",

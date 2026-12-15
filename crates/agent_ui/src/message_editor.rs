@@ -1965,6 +1965,18 @@ impl MessageEditor {
         });
     }
 
+    /// Zzed: adds a removable "quote" chip (blockquote + optional comment)
+    /// at the end of the draft. See `crate::zzed_quote`.
+    pub fn insert_quote_chip(
+        &mut self,
+        quote: &str,
+        comment: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::zzed_quote::insert_quote_chip(&self.editor, quote, comment, window, cx);
+    }
+
     pub fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if text.is_empty() {
             return;
