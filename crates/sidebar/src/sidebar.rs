@@ -1,5 +1,6 @@
 mod thread_switcher;
 // Zzed: list only the current worktree's threads by default.
+mod zzed_other_checkouts;
 mod zzed_worktree_filter;
 
 use acp_thread::ThreadStatus;
@@ -982,6 +983,7 @@ pub struct Sidebar {
     /// Display names of other release channels that have threads available to
     /// import.
     cross_channel_import_channels: Vec<SharedString>,
+    zzed_attention: zzed_other_checkouts::AttentionTracker,
 }
 
 impl Sidebar {
@@ -1126,6 +1128,7 @@ impl Sidebar {
             update_task: None,
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
+            zzed_attention: zzed_other_checkouts::AttentionTracker::default(),
         }
     }
 
@@ -2288,6 +2291,11 @@ impl Sidebar {
         self.apply_list_state_diff(&previous_shapes, multi_workspace.read(cx));
 
         self.prefetch_worktree_default_branches(cx);
+
+        let worktree_attention = self.zzed_attention.refresh(multi_workspace.read(cx), cx);
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.set_worktree_attention(worktree_attention, cx);
+        });
 
         if had_notifications != self.has_notifications(cx) {
             multi_workspace.update(cx, |_, cx| {
@@ -8464,6 +8472,7 @@ impl Render for Sidebar {
                                         cx,
                                     ),
                             )
+                            .children(zzed_other_checkouts::render(self, window, cx))
                         }
                     }),
                 SidebarView::Archive(archive_view) => this.child(archive_view.clone()),

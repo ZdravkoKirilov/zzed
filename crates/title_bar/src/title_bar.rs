@@ -239,6 +239,10 @@ impl Render for TitleBar {
                 .and_then(|ws| ws.read(cx).multi_workspace().cloned())
             {
                 self.multi_workspace = Some(mw.clone());
+                if let Some(multi_workspace) = mw.upgrade() {
+                    self._subscriptions
+                        .push(cx.observe(&multi_workspace, |_, _, cx| cx.notify()));
+                }
                 self.platform_titlebar.update(cx, |titlebar, _cx| {
                     titlebar.set_multi_workspace(mw);
                 });
@@ -523,6 +527,10 @@ impl TitleBar {
             ));
         }
         subscriptions.push(cx.observe_button_layout_changed(window, |_, _, cx| cx.notify()));
+        // Zzed: the worktree button's attention dot is kept on the multi-workspace.
+        if let Some(multi_workspace) = multi_workspace.as_ref().and_then(|mw| mw.upgrade()) {
+            subscriptions.push(cx.observe(&multi_workspace, |_, _, cx| cx.notify()));
+        }
         if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
             subscriptions.push(cx.subscribe(&trusted_worktrees, |_, _, _, cx| {
                 cx.notify();
@@ -1013,6 +1021,17 @@ impl TitleBar {
             worktree_label.clone()
         };
 
+        // Zzed: a dot when an agent thread in another worktree of this project wants attention.
+        let worktree_attention = self
+            .multi_workspace
+            .as_ref()
+            .and_then(|multi_workspace| multi_workspace.upgrade())
+            .and_then(|multi_workspace| {
+                multi_workspace
+                    .read(cx)
+                    .project_group_attention(&workspace, cx)
+            });
+
         let worktree_button = settings.show_worktree_name.then(|| {
             let project = self.project.clone();
             let workspace_handle = workspace.downgrade();
@@ -1036,14 +1055,18 @@ impl TitleBar {
                             Icon::new(IconName::GitWorktree)
                                 .size(IconSize::XSmall)
                                 .color(Color::Muted),
-                        ),
-                    move |_window, cx| {
-                        Tooltip::with_meta(
-                            "Worktree",
-                            Some(&zed_actions::git::Worktree),
-                            format!("Currently In Use: {}", worktree_label),
-                            cx,
                         )
+                        .end_icon(worktree_attention.map(|attention| attention.icon())),
+                    move |_window, cx| {
+                        let meta = match worktree_attention {
+                            Some(attention) => format!(
+                                "Currently In Use: {}\n{} in another worktree",
+                                worktree_label,
+                                attention.description()
+                            ),
+                            None => format!("Currently In Use: {}", worktree_label),
+                        };
+                        Tooltip::with_meta("Worktree", Some(&zed_actions::git::Worktree), meta, cx)
                     },
                 )
                 .anchor(gpui::Anchor::TopLeft)

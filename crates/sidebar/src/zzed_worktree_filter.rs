@@ -33,7 +33,7 @@ pub(crate) fn init(cx: &mut App) {
     }
 }
 
-fn show_all_threads(cx: &App) -> bool {
+pub(crate) fn show_all_threads(cx: &App) -> bool {
     cx.try_global::<WorktreeFilterState>()
         .is_some_and(|state| state.show_all)
 }

@@ -35,7 +35,7 @@ use util::{
 };
 use workspace::{
     ModalView, MultiWorkspace, MultiWorkspaceEvent, OpenMode, RemovalIntent, Workspace,
-    dock::DockPosition, notifications::DetachAndPromptErr,
+    WorktreeAttention, dock::DockPosition, notifications::DetachAndPromptErr,
 };
 
 use crate::notifications::show_error_toast;
@@ -1107,6 +1107,25 @@ impl WorktreePickerDelegate {
         open_workspaces
     }
 
+    /// Zzed: whether an agent thread in the window's workspace for this worktree wants attention.
+    fn worktree_attention(
+        &self,
+        worktree_path: &Path,
+        window: &Window,
+        cx: &App,
+    ) -> Option<WorktreeAttention> {
+        let multi_workspace = window.root::<MultiWorkspace>().flatten()?;
+        let multi_workspace = multi_workspace.read(cx);
+        let project = self.project.read(cx);
+        let (_, non_git_paths) = classify_worktrees(project, cx);
+        let workspace = multi_workspace.workspace_for_paths(
+            &PathList::new(&switch_worktree_paths(worktree_path, &non_git_paths)),
+            project.remote_connection_options(cx),
+            cx,
+        )?;
+        multi_workspace.worktree_attention(&workspace)
+    }
+
     fn closed_group_checkouts(&self) -> Vec<GroupCheckout> {
         if !self.worktrees_loaded {
             return Vec::new();
@@ -2099,7 +2118,7 @@ impl PickerDelegate for WorktreePickerDelegate {
         &self,
         ix: usize,
         selected: bool,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         let entry = self.matches.get(ix)?;
@@ -2154,15 +2173,26 @@ impl PickerDelegate for WorktreePickerDelegate {
                 open_workspace,
                 positions,
                 branch_positions,
-            } => Some(render_workspace_row(
-                SharedString::from(format!("open-workspace-{ix}")),
-                open_workspace.name.clone(),
-                positions.clone(),
-                open_workspace.branch.clone(),
-                branch_positions.clone(),
-                open_workspace.paths.clone(),
-                selected,
-            )),
+            } => {
+                let attention = window
+                    .root::<MultiWorkspace>()
+                    .flatten()
+                    .zip(open_workspace.workspace.upgrade())
+                    .and_then(|(multi_workspace, workspace)| {
+                        multi_workspace.read(cx).worktree_attention(&workspace)
+                    });
+                Some(render_workspace_row(
+                    SharedString::from(format!("open-workspace-{ix}")),
+                    open_workspace.name.clone(),
+                    positions.clone(),
+                    open_workspace.branch.clone(),
+                    branch_positions.clone(),
+                    open_workspace.paths.clone(),
+                    attention,
+                    selected,
+                    cx,
+                ))
+            }
             WorktreeEntry::ClosedCheckout {
                 checkout,
                 positions,
@@ -2174,7 +2204,9 @@ impl PickerDelegate for WorktreePickerDelegate {
                 checkout.branch.clone(),
                 branch_positions.clone(),
                 checkout.path.compact().to_string_lossy().into_owned(),
+                None,
                 selected,
+                cx,
             )),
             WorktreeEntry::Worktree {
                 worktree,
@@ -2192,6 +2224,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                 let sha = worktree.sha.chars().take(7).collect::<String>();
 
                 let is_current = self.active_worktree_paths.contains(&worktree.path);
+                let attention = self.worktree_attention(&worktree.path, window, cx);
                 let is_deleting = self.deleting_worktree_paths.contains(&worktree.path);
                 let can_delete = self.can_delete_worktree(worktree);
                 let can_remove_from_window =
@@ -2227,8 +2260,25 @@ impl PickerDelegate for WorktreePickerDelegate {
                                         .w_full()
                                         .min_w_0()
                                         .child(
-                                            HighlightedLabel::new(first_line.to_owned(), positions)
-                                                .truncate(),
+                                            h_flex()
+                                                .min_w_0()
+                                                .gap_1p5()
+                                                .child(
+                                                    HighlightedLabel::new(
+                                                        first_line.to_owned(),
+                                                        positions,
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .when_some(attention, |this, attention| {
+                                                    this.child(attention_dot(
+                                                        attention,
+                                                        SharedString::from(format!(
+                                                            "worktree-attention-{ix}"
+                                                        )),
+                                                        cx,
+                                                    ))
+                                                }),
                                         )
                                         .child(
                                             h_flex()
@@ -2602,8 +2652,11 @@ fn render_workspace_row(
     branch: Option<String>,
     branch_positions: Vec<usize>,
     paths: String,
+    attention: Option<WorktreeAttention>,
     selected: bool,
+    cx: &App,
 ) -> AnyElement {
+    let attention_id = SharedString::from(format!("{id}-attention"));
     ListItem::new(id)
         .inset(true)
         .spacing(ListItemSpacing::Sparse)
@@ -2621,7 +2674,15 @@ fn render_workspace_row(
                     v_flex()
                         .w_full()
                         .min_w_0()
-                        .child(HighlightedLabel::new(name, positions).truncate())
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .gap_1p5()
+                                .child(HighlightedLabel::new(name, positions).truncate())
+                                .when_some(attention, |this, attention| {
+                                    this.child(attention_dot(attention, attention_id, cx))
+                                }),
+                        )
                         .child(
                             h_flex()
                                 .w_full()
@@ -2650,6 +2711,14 @@ fn render_workspace_row(
                         ),
                 ),
         )
+        .into_any_element()
+}
+
+fn attention_dot(attention: WorktreeAttention, id: SharedString, cx: &App) -> AnyElement {
+    div()
+        .id(id)
+        .child(attention.dot(cx))
+        .tooltip(Tooltip::text(attention.description()))
         .into_any_element()
 }
 
