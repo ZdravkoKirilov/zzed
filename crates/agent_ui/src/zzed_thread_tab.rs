@@ -749,30 +749,30 @@ pub(crate) fn note_panel_thread_focused(cx: &mut App) {
 }
 
 /// The agent's icon, from the same sources as the agent panel's new-thread
-/// menu: the installed agent server first, then the ACP registry.
+/// menu: the installed agent server first, then the ACP registry. Takes the
+/// project rather than the workspace, because callers may be running inside a
+/// workspace update, where reading the workspace panics.
 fn agent_icon(
     conversation_view: &Entity<ConversationView>,
-    workspace: &WeakEntity<Workspace>,
+    project: &Entity<Project>,
     cx: &App,
 ) -> Icon {
     let agent_id = match conversation_view.read(cx).agent_key() {
         Agent::Custom { id } => id.clone(),
         _ => return Icon::new(IconName::ZedAgent),
     };
-    let icon_path = workspace.upgrade().and_then(|workspace| {
-        let project = workspace.read(cx).project().read(cx);
-        project
-            .agent_server_store()
-            .read(cx)
-            .agent_icon(&agent_id)
-            .or_else(|| {
-                project::AgentRegistryStore::try_global(cx)?
-                    .read(cx)
-                    .agent(&agent_id)?
-                    .icon_path()
-                    .cloned()
-            })
-    });
+    let icon_path = project
+        .read(cx)
+        .agent_server_store()
+        .read(cx)
+        .agent_icon(&agent_id)
+        .or_else(|| {
+            project::AgentRegistryStore::try_global(cx)?
+                .read(cx)
+                .agent(&agent_id)?
+                .icon_path()
+                .cloned()
+        });
     match icon_path {
         Some(icon_path) => Icon::from_external_svg(icon_path),
         None => Icon::new(IconName::Sparkle),
@@ -920,7 +920,9 @@ impl Item for ZzedThreadTab {
     }
 
     fn tab_icon(&self, _window: &Window, cx: &App) -> Option<Icon> {
-        Some(agent_icon(&self.conversation_view, &self.workspace, cx))
+        let workspace = self.workspace.upgrade()?;
+        let project = workspace.read(cx).project();
+        Some(agent_icon(&self.conversation_view, project, cx))
     }
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {

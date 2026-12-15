@@ -167,7 +167,7 @@ fn open_threads(
         entries.push(ThreadTargetEntry {
             target: ThreadTarget::Panel,
             title: thread_title(conversation_view, cx),
-            icon: agent_icon(conversation_view, &weak_workspace, cx),
+            icon: agent_icon(conversation_view, workspace.project(), cx),
         });
     }
 
@@ -188,7 +188,7 @@ fn open_threads(
             let tab_state = tab.read(cx);
             (
                 tab_state.title.clone(),
-                agent_icon(&tab_state.conversation_view, &weak_workspace, cx),
+                agent_icon(&tab_state.conversation_view, workspace.project(), cx),
             )
         };
         entries.push(ThreadTargetEntry {
