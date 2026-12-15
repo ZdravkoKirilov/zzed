@@ -264,6 +264,22 @@
     },
   },
   {
+    // Zzed: move the active agent thread into a center tab.
+    "context": "AgentPanel",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-alt-shift-t": "agent::OpenThreadInTab",
+    },
+  },
+  {
+    // Zzed: move a thread tab back into the agent panel.
+    "context": "ZzedThreadTab",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-alt-shift-t": "agent::MoveThreadToPanel",
+    },
+  },
+  {
     // Zzed: "Reply to selection" box under a selection in an agent reply.
     "context": "AgentQuoteReplyEditor > Editor",
     "use_key_equivalents": true,

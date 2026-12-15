@@ -105,6 +105,10 @@ use workspace::{
     notifications::NotifyTaskExt as _,
 };
 
+// Zzed: agent threads as center tabs. A child module so it can reach panel internals.
+#[path = "zzed_thread_tab.rs"]
+pub mod zzed_thread_tab;
+
 struct AgentAccountLabels {
     status: watch::Receiver<Option<acp_v2::AuthStatusResponse>>,
     _updates: Task<()>,
@@ -469,6 +473,7 @@ struct SerializedActiveThread {
 }
 
 pub fn init(cx: &mut App) {
+    zzed_thread_tab::init(cx);
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
             workspace
@@ -4576,6 +4581,11 @@ impl AgentPanel {
             });
         }
 
+        // Zzed: a thread open in a center tab is shown there, not copied here.
+        if zzed_thread_tab::activate_thread_tab(&self.workspace, thread_id, focus, window, cx) {
+            return;
+        }
+
         // Check if the active view already holds this thread.
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             if conversation_view.read(cx).thread_id == thread_id {
@@ -5813,6 +5823,11 @@ impl AgentPanel {
                                         }
                                     });
                                 }
+
+                                menu = menu.action(
+                                    "Open Thread in Tab",
+                                    Box::new(zzed_thread_tab::OpenThreadInTab),
+                                );
 
                                 menu = menu.separator();
                             }

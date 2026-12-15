@@ -1,0 +1,611 @@
+//! Zzed: show an agent thread as a center-pane tab.
+//!
+//! Declared as a child module of `agent_panel` so it can reach the panel's
+//! private state without widening upstream visibility. A thread lives in
+//! exactly one place at a time: the panel or a tab. Moving it hands over the
+//! same `Entity<ConversationView>`, so a running generation keeps going.
+
+use std::time::Duration;
+
+use acp_thread::{AcpThread, AcpThreadEvent};
+use anyhow::{Context as _, Result};
+use collections::HashMap;
+use gpui::{
+    App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global,
+    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, TaskExt as _,
+    WeakEntity, Window, actions, div,
+};
+use project::Project;
+use ui::{ActiveTheme as _, Icon, IconName, InteractiveElement as _};
+use workspace::item::{Item, ItemEvent, SerializableItem};
+use workspace::{ItemId, SaveIntent, Workspace, WorkspaceId, delete_unloaded_items};
+
+use super::{AgentPanel, AgentPanelEvent, BaseView};
+use crate::conversation_view::RootThreadUpdated;
+use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore};
+use crate::{Agent, AgentInitialContent, AgentThreadSource, ConversationView};
+
+actions!(
+    agent,
+    [
+        /// Moves the agent panel's active thread into a center tab.
+        OpenThreadInTab,
+        /// Moves the focused agent thread tab back into the agent panel.
+        MoveThreadToPanel,
+    ]
+);
+
+const PANEL_WAIT_INTERVAL: Duration = Duration::from_millis(100);
+const PANEL_WAIT_ATTEMPTS: usize = 300;
+
+pub(super) fn init(cx: &mut App) {
+    cx.set_global(ZzedThreadTabRegistry::default());
+    workspace::register_serializable_item::<ZzedThreadTab>(cx);
+    cx.observe_new(
+        |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
+            workspace
+                .register_action(|workspace, _: &OpenThreadInTab, window, cx| {
+                    open_active_panel_thread_in_tab(workspace, window, cx);
+                })
+                .register_action(|workspace, _: &MoveThreadToPanel, window, cx| {
+                    move_active_tab_to_panel(workspace, window, cx);
+                });
+        },
+    )
+    .detach();
+}
+
+/// Where each tabbed thread is shown, keyed by thread id. Kept as a global so
+/// callers deep inside other entity updates (thread mentions, the sidebar)
+/// can ask without reading the workspace, which may be mid-update.
+#[derive(Default)]
+struct ZzedThreadTabRegistry {
+    tabs: HashMap<ThreadId, RegisteredTab>,
+}
+
+struct RegisteredTab {
+    workspace: WeakEntity<Workspace>,
+    tab: WeakEntity<ZzedThreadTab>,
+}
+
+impl Global for ZzedThreadTabRegistry {}
+
+/// If `thread_id` is open in a tab of `workspace`, activates that tab and
+/// returns true. Activation is deferred because callers may be inside an
+/// update of the workspace or the thread itself.
+pub fn activate_thread_tab(
+    workspace: &WeakEntity<Workspace>,
+    thread_id: ThreadId,
+    focus: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let Some(registered) = cx
+        .try_global::<ZzedThreadTabRegistry>()
+        .and_then(|registry| registry.tabs.get(&thread_id))
+    else {
+        return false;
+    };
+    if registered.workspace != *workspace {
+        return false;
+    }
+    let (Some(tab), Some(workspace)) = (registered.tab.upgrade(), workspace.upgrade()) else {
+        return false;
+    };
+    window.defer(cx, move |window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.activate_item(&tab, true, focus, window, cx);
+        });
+    });
+    true
+}
+
+/// Opens a thread from history (the sidebar's "Open in Tab") as a center tab,
+/// taking it from the agent panel when the panel holds it.
+pub fn open_thread_in_tab(
+    workspace: &Entity<Workspace>,
+    thread_id: ThreadId,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if activate_thread_tab(&workspace.downgrade(), thread_id, true, window, cx) {
+        return;
+    }
+    workspace.update(cx, |workspace, cx| {
+        let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+            return;
+        };
+        let conversation_view = panel.update(cx, |panel, cx| {
+            panel.zzed_take_or_load_conversation_view(thread_id, window, cx)
+        });
+        add_tab(workspace, conversation_view, window, cx);
+    });
+}
+
+fn open_active_panel_thread_in_tab(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+        return;
+    };
+    let Some(conversation_view) = panel.update(cx, |panel, cx| {
+        panel.zzed_take_active_conversation_view(window, cx)
+    }) else {
+        return;
+    };
+    add_tab(workspace, conversation_view, window, cx);
+}
+
+fn add_tab(
+    workspace: &mut Workspace,
+    conversation_view: Entity<ConversationView>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let workspace_handle = workspace.weak_handle();
+    let tab = cx.new(|cx| ZzedThreadTab::new(conversation_view, workspace_handle, cx));
+    if !workspace.add_item_to_center(Box::new(tab.clone()), window, cx) {
+        workspace.add_item_to_active_pane(Box::new(tab), None, true, window, cx);
+    }
+}
+
+fn move_active_tab_to_panel(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(tab) = workspace.active_item_as::<ZzedThreadTab>(cx) else {
+        return;
+    };
+    let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+        return;
+    };
+    let Some(pane) = workspace.pane_for(&tab) else {
+        return;
+    };
+    let (thread_id, conversation_view) = {
+        let tab = tab.read(cx);
+        (tab.thread_id, tab.conversation_view.clone())
+    };
+    unregister_tab(thread_id, tab.entity_id(), cx);
+
+    let close_task = pane.update(cx, |pane, cx| {
+        pane.close_item_by_id(tab.entity_id(), SaveIntent::Skip, window, cx)
+    });
+    // Hand the thread to the panel only once the tab is gone, so the same view
+    // is never laid out in two places in one frame.
+    cx.spawn_in(window, async move |workspace, cx| {
+        close_task.await?;
+        panel.update_in(cx, |panel, window, cx| {
+            panel.zzed_show_conversation_view(conversation_view, window, cx);
+        })?;
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        })?;
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+}
+
+fn unregister_tab(thread_id: ThreadId, tab_id: EntityId, cx: &mut App) {
+    let registry = cx.default_global::<ZzedThreadTabRegistry>();
+    if registry
+        .tabs
+        .get(&thread_id)
+        .is_some_and(|registered| registered.tab.entity_id() == tab_id)
+    {
+        registry.tabs.remove(&thread_id);
+    }
+}
+
+pub struct ZzedThreadTab {
+    thread_id: ThreadId,
+    conversation_view: Entity<ConversationView>,
+    workspace: WeakEntity<Workspace>,
+    title: SharedString,
+    root_thread: Option<Entity<AcpThread>>,
+    _root_thread_subscription: Option<Subscription>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ZzedThreadTab {
+    fn new(
+        conversation_view: Entity<ConversationView>,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let thread_id = conversation_view.read(cx).thread_id;
+        let title = conversation_view.read(cx).title(cx);
+        let tab = cx.weak_entity();
+        cx.default_global::<ZzedThreadTabRegistry>().tabs.insert(
+            thread_id,
+            RegisteredTab {
+                workspace: workspace.clone(),
+                tab,
+            },
+        );
+        let subscriptions = vec![
+            cx.observe(&conversation_view, |this, _, cx| this.refresh(cx)),
+            cx.subscribe(&conversation_view, |this, _, _: &RootThreadUpdated, cx| {
+                this.refresh(cx)
+            }),
+        ];
+        let mut this = Self {
+            thread_id,
+            conversation_view,
+            workspace,
+            title,
+            root_thread: None,
+            _root_thread_subscription: None,
+            _subscriptions: subscriptions,
+        };
+        this.refresh(cx);
+        this
+    }
+
+    /// Re-reads the title and follows the root thread, which is replaced once
+    /// the agent connection finishes loading.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let root_thread = self.conversation_view.read(cx).root_thread(cx);
+        let root_thread_changed = root_thread.as_ref().map(Entity::entity_id)
+            != self.root_thread.as_ref().map(Entity::entity_id);
+        if root_thread_changed {
+            self._root_thread_subscription = root_thread.as_ref().map(|thread| {
+                cx.subscribe(thread, |this, _, event: &AcpThreadEvent, cx| {
+                    if matches!(event, AcpThreadEvent::TitleUpdated) {
+                        this.refresh(cx);
+                    }
+                })
+            });
+            self.root_thread = root_thread;
+        }
+
+        let title = self.conversation_view.read(cx).title(cx);
+        if title != self.title {
+            self.title = title;
+            cx.emit(ItemEvent::UpdateTab);
+        }
+    }
+}
+
+impl EventEmitter<ItemEvent> for ZzedThreadTab {}
+
+impl Focusable for ZzedThreadTab {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.conversation_view.focus_handle(cx)
+    }
+}
+
+impl Render for ZzedThreadTab {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .key_context("ZzedThreadTab")
+            .size_full()
+            .bg(cx.theme().colors().panel_background)
+            .child(self.conversation_view.clone())
+    }
+}
+
+impl Item for ZzedThreadTab {
+    type Event = ItemEvent;
+
+    fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+        self.title.clone()
+    }
+
+    fn tab_tooltip_text(&self, _cx: &App) -> Option<SharedString> {
+        Some(self.title.clone())
+    }
+
+    fn tab_icon(&self, _window: &Window, cx: &App) -> Option<Icon> {
+        let icon = match self.conversation_view.read(cx).agent_key() {
+            Agent::NativeAgent => IconName::ZedAgent,
+            _ => IconName::Sparkle,
+        };
+        Some(Icon::new(icon))
+    }
+
+    fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
+        f(*event)
+    }
+
+    fn on_removed(&self, cx: &mut Context<Self>) {
+        // Dragging a tab to another pane also removes it, so wait a tick and
+        // only treat it as closed if no pane holds it any more. A closed tab
+        // parks its thread in the panel's background threads, so a running
+        // generation is not cancelled by closing the tab.
+        let thread_id = self.thread_id;
+        let conversation_view = self.conversation_view.clone();
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |this, cx| {
+            cx.update(|cx| {
+                let Some(workspace) = workspace.upgrade() else {
+                    return;
+                };
+                let tab = this.upgrade();
+                if tab
+                    .as_ref()
+                    .is_some_and(|tab| workspace.read(cx).pane_for(tab).is_some())
+                {
+                    return;
+                }
+                if let Some(tab) = tab {
+                    unregister_tab(thread_id, tab.entity_id(), cx);
+                } else {
+                    let registry = cx.default_global::<ZzedThreadTabRegistry>();
+                    if registry
+                        .tabs
+                        .get(&thread_id)
+                        .is_some_and(|registered| registered.tab.upgrade().is_none())
+                    {
+                        registry.tabs.remove(&thread_id);
+                    }
+                }
+                if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
+                    panel.update(cx, |panel, cx| {
+                        panel.zzed_adopt_closed_tab_thread(conversation_view, cx)
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+impl SerializableItem for ZzedThreadTab {
+    fn serialized_item_kind() -> &'static str {
+        "ZzedThreadTab"
+    }
+
+    fn cleanup(
+        workspace_id: WorkspaceId,
+        alive_items: Vec<ItemId>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let db = persistence::ZzedThreadTabDb::global(cx);
+        delete_unloaded_items(alive_items, workspace_id, "zzed_thread_tabs", &db, cx)
+    }
+
+    fn deserialize(
+        _project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        workspace_id: WorkspaceId,
+        item_id: ItemId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        let db = persistence::ZzedThreadTabDb::global(cx);
+        window.spawn(cx, async move |cx| {
+            let thread_id = db
+                .get_thread_tab(item_id, workspace_id)?
+                .context("no saved agent thread tab")?;
+
+            if let Some(reload_task) = cx.update(|_window, cx| {
+                ThreadMetadataStore::try_global(cx).map(|store| store.read(cx).reload_task())
+            })? {
+                reload_task.await;
+            }
+
+            // Items are restored while the workspace is still loading its
+            // panels, so the agent panel may not exist yet.
+            let mut panel = None;
+            for _ in 0..PANEL_WAIT_ATTEMPTS {
+                panel =
+                    workspace.read_with(cx, |workspace, cx| workspace.panel::<AgentPanel>(cx))?;
+                if panel.is_some() {
+                    break;
+                }
+                cx.background_executor().timer(PANEL_WAIT_INTERVAL).await;
+            }
+            let panel = panel.context("agent panel did not load")?;
+
+            cx.update(|window, cx| {
+                let conversation_view = panel.update(cx, |panel, cx| {
+                    panel.zzed_take_or_load_conversation_view(thread_id, window, cx)
+                });
+                cx.new(|cx| ZzedThreadTab::new(conversation_view, workspace, cx))
+            })
+        })
+    }
+
+    fn serialize(
+        &mut self,
+        workspace: &mut Workspace,
+        item_id: ItemId,
+        _closing: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<()>>> {
+        let workspace_id = workspace.database_id()?;
+        let thread_id = self.thread_id;
+        let db = persistence::ZzedThreadTabDb::global(cx);
+        Some(cx.background_spawn(async move {
+            db.save_thread_tab(item_id, workspace_id, thread_id).await
+        }))
+    }
+
+    fn should_serialize(&self, _event: &Self::Event) -> bool {
+        false
+    }
+}
+
+impl AgentPanel {
+    /// Detaches the active thread from the panel so a tab can own it, and
+    /// shows a fresh draft in its place.
+    fn zzed_take_active_conversation_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ConversationView>> {
+        let BaseView::AgentThread { conversation_view } = &self.base_view else {
+            return None;
+        };
+        let conversation_view = conversation_view.clone();
+        if self
+            .draft_thread
+            .as_ref()
+            .is_some_and(|draft| draft.entity_id() == conversation_view.entity_id())
+        {
+            self.draft_thread = None;
+            self._draft_editor_observation = None;
+        }
+        // Not routed through set_base_view, which would park the thread in
+        // retained_threads and leave the panel holding it too.
+        self.base_view = BaseView::Uninitialized;
+        self.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
+        self.serialize(cx);
+        cx.emit(AgentPanelEvent::ActiveViewChanged);
+        cx.notify();
+        Some(conversation_view)
+    }
+
+    /// Returns the panel's in-memory view of `thread_id` (detaching it from
+    /// the panel), or loads it from history the way the sidebar does.
+    fn zzed_take_or_load_conversation_view(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ConversationView> {
+        if self.active_thread_id(cx) == Some(thread_id)
+            && let Some(conversation_view) = self.zzed_take_active_conversation_view(window, cx)
+        {
+            return conversation_view;
+        }
+        if let Some(conversation_view) = self.remove_retained_thread(&thread_id) {
+            return conversation_view;
+        }
+
+        let metadata = ThreadMetadataStore::try_global(cx)
+            .and_then(|store| store.read(cx).entry(thread_id).cloned());
+        let agent = metadata
+            .as_ref()
+            .map(|metadata| Agent::from(metadata.agent_id.clone()))
+            .unwrap_or_else(|| self.selected_agent.clone());
+        let work_dirs = metadata
+            .as_ref()
+            .map(|metadata| metadata.folder_paths().clone());
+        let title = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.title.clone());
+        let is_draft = metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.is_draft());
+        let initial_content = is_draft
+            .then(|| crate::draft_prompt_store::read(thread_id, cx))
+            .flatten()
+            .map(|blocks| AgentInitialContent::ContentBlock {
+                blocks,
+                auto_submit: false,
+            });
+
+        // Creating a thread makes its agent the panel's selected agent; a
+        // tab should not change what the panel's "new thread" starts.
+        let previously_selected_agent = self.selected_agent.clone();
+        let thread = self.create_agent_thread_with_server(
+            agent,
+            None,
+            Some(thread_id),
+            work_dirs,
+            title,
+            initial_content,
+            None,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+        self.set_selected_agent_and_persist(previously_selected_agent, cx);
+        thread.conversation_view
+    }
+
+    fn zzed_show_conversation_view(
+        &mut self,
+        conversation_view: Entity<ConversationView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let thread_id = conversation_view.read(cx).thread_id;
+        self.remove_retained_thread(&thread_id);
+        self.set_base_view(
+            BaseView::AgentThread { conversation_view },
+            true,
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn zzed_adopt_closed_tab_thread(
+        &mut self,
+        conversation_view: Entity<ConversationView>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .active_conversation_view()
+            .is_some_and(|active| active.entity_id() == conversation_view.entity_id())
+        {
+            return;
+        }
+        let thread_id = conversation_view.read(cx).thread_id;
+        if self.retained_threads.contains_key(&thread_id) {
+            return;
+        }
+        self.insert_retained_thread(thread_id, conversation_view, cx);
+        self.cleanup_retained_threads(cx);
+        cx.emit(AgentPanelEvent::EntryChanged);
+    }
+}
+
+mod persistence {
+    use db::{
+        query,
+        sqlez::{domain::Domain, thread_safe_connection::ThreadSafeConnection},
+        sqlez_macros::sql,
+    };
+    use workspace::{ItemId, WorkspaceDb, WorkspaceId};
+
+    use crate::thread_metadata_store::ThreadId;
+
+    pub struct ZzedThreadTabDb(ThreadSafeConnection);
+
+    impl Domain for ZzedThreadTabDb {
+        const NAME: &str = stringify!(ZzedThreadTabDb);
+
+        const MIGRATIONS: &[&str] = &[sql!(
+            CREATE TABLE zzed_thread_tabs (
+                workspace_id INTEGER,
+                item_id INTEGER,
+                thread_id BLOB NOT NULL,
+
+                PRIMARY KEY(workspace_id, item_id),
+                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                ON DELETE CASCADE
+            ) STRICT;
+        )];
+    }
+
+    db::static_connection!(ZzedThreadTabDb, [WorkspaceDb]);
+
+    impl ZzedThreadTabDb {
+        query! {
+            pub async fn save_thread_tab(
+                item_id: ItemId,
+                workspace_id: WorkspaceId,
+                thread_id: ThreadId
+            ) -> Result<()> {
+                INSERT OR REPLACE INTO zzed_thread_tabs(item_id, workspace_id, thread_id)
+                VALUES (?, ?, ?)
+            }
+        }
+
+        query! {
+            pub fn get_thread_tab(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<ThreadId>> {
+                SELECT thread_id
+                FROM zzed_thread_tabs
+                WHERE item_id = ? AND workspace_id = ?
+            }
+        }
+    }
+}

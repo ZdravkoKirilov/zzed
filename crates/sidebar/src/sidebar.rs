@@ -3917,6 +3917,17 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // Zzed: a thread open in a center tab is focused there instead.
+        if agent_ui::zzed_thread_tab::activate_thread_tab(
+            &workspace.downgrade(),
+            metadata.thread_id,
+            focus,
+            window,
+            cx,
+        ) {
+            return;
+        }
+
         let load_thread = |agent_panel: Entity<AgentPanel>,
                            metadata: &ThreadMetadata,
                            focus: bool,
@@ -6810,6 +6821,18 @@ impl Sidebar {
                                         );
                                     }
                                 }
+                            });
+                        }
+
+                        if let Some(thread_workspace) = thread_workspace.clone() {
+                            // Zzed: show this thread as a center tab.
+                            menu = menu.entry("Open in Tab", None, move |window, cx| {
+                                agent_ui::zzed_thread_tab::open_thread_in_tab(
+                                    &thread_workspace,
+                                    thread_id,
+                                    window,
+                                    cx,
+                                );
                             });
                         }
 
