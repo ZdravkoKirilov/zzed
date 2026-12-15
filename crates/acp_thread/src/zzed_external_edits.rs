@@ -2,29 +2,26 @@
 //!
 //! Zed's review UI (the edits bar with Review, Keep and Reject) is driven by the thread's
 //! [`ActionLog`](action_log::ActionLog). Agents like Gemini CLI save files through Zed
-//! (`fs/write_text_file`), so the action log sees every edit. Droid, Claude Code, Codex and
-//! Amp write to disk directly. Zed only notices when its file watcher reloads the buffer,
-//! and a reload looks like the user's own edit, so nothing shows up for review.
+//! (`fs/write_text_file`), so the action log sees every edit. Droid and Claude Code write to
+//! disk directly. Zed only notices when its file watcher reloads the buffer, and a reload
+//! looks like the user's own edit, so nothing shows up for review.
 //!
-//! This module closes that gap for any agent:
+//! This module closes that gap:
 //!
 //! 1. When an edit tool call starts, we work out which files it touches (from `locations`,
-//!    the ACP `diff` content, or an apply_patch / unified diff in the input or output).
+//!    the ACP `diff` content, or a path in the raw input).
 //! 2. We open each file and tell the action log "an agent is editing this". Until the call
 //!    finishes, every change to that buffer counts as the agent's.
 //! 3. When the call finishes, we reload the buffer from disk (the watcher may be slower than
 //!    the agent) and then end the edit.
 //! 4. If the agent's write landed before we had the file open, we rebuild the "before" text
 //!    from the agent's own diff, so the edit still shows up for review.
-//!
-//! It also turns patch text (Amp sends `kind: "other"` with an apply_patch input and a JSON
-//! summary holding a unified diff) into real diff cards.
 
 use crate::{
-    AcpThread, AcpThreadEvent, AgentThreadEntry, PreparedToolCallContent, ToolCall,
-    ToolCallContent, ToolCallOrigin, ToolCallStatus, ToolCallText,
+    AcpThread, AcpThreadEvent, AgentThreadEntry, ToolCall, ToolCallContent, ToolCallOrigin,
+    ToolCallStatus,
 };
-use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
+use agent_client_protocol::v2::schema as acp_v2;
 use collections::HashMap;
 use gpui::{Context, Entity};
 use language::Buffer;
@@ -72,18 +69,12 @@ impl AcpThread {
             return;
         }
         let id = call.id.clone();
-
-        self.zzed_add_patch_diff_cards(ix, cx);
-
-        let Some(AgentThreadEntry::ToolCall(call)) = self.entries.get(ix) else {
-            return;
-        };
         match call.status() {
             ToolCallStatus::Pending
             | ToolCallStatus::InProgress
             | ToolCallStatus::WaitingForConfirmation
             | ToolCallStatus::Paused => {
-                for path in edited_paths(call, cx) {
+                for path in edited_paths(call) {
                     self.zzed_begin_external_edit(id.clone(), path, cx);
                 }
             }
@@ -206,18 +197,13 @@ impl AcpThread {
         }
         let mut base = buffer.read(cx).text();
         let mut changed = false;
-        for (old, new) in edit_pairs(call, path, cx) {
+        for (old, new) in edit_pairs(call, path) {
             let old = old.unwrap_or_default();
             if old == new {
                 continue;
             }
-            if base == new {
-                // The diff holds the whole file (Gemini-style).
-                base = old;
-                changed = true;
-            } else if !new.is_empty() && base.matches(new.as_str()).count() == 1 {
-                // The diff holds only the changed snippet: put the old snippet back.
-                base = base.replacen(new.as_str(), &old, 1);
+            if let Some(undone) = undo_snippet(&base, &old, &new) {
+                base = undone;
                 changed = true;
             }
         }
@@ -227,66 +213,10 @@ impl AcpThread {
             });
         }
     }
-
-    /// Agents like Amp describe edits as patch text instead of ACP diffs. Turn that text
-    /// into real diff cards, one per file, and drop Amp's raw JSON summary.
-    fn zzed_add_patch_diff_cards(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(AgentThreadEntry::ToolCall(call)) = self.entries.get(ix) else {
-            return;
-        };
-        if call.diffs().next().is_some()
-            || call
-                .content()
-                .iter()
-                .any(|content| matches!(content, ToolCallContent::DiffPatch { .. }))
-        {
-            return;
-        }
-        let files = patch_files(call, cx);
-        if files.is_empty() {
-            return;
-        }
-        let languages = self.project.read(cx).languages().clone();
-        let cards = files
-            .into_iter()
-            .filter(|file| file.kind != PatchFileKind::Delete && !file.hunks.is_empty())
-            .map(|file| {
-                let old = file.hunks.iter().map(|hunk| hunk.old.as_str()).collect::<String>();
-                let new = file.hunks.iter().map(|hunk| hunk.new.as_str()).collect::<String>();
-                let mut diff = acp_v1::Diff::new(file.path, new);
-                if file.kind != PatchFileKind::Add {
-                    diff = diff.old_text(old);
-                }
-                ToolCallContent::from_prepared(
-                    PreparedToolCallContent::LegacyDiff(diff),
-                    &languages,
-                    cx,
-                )
-            })
-            .collect::<Vec<_>>();
-        if cards.is_empty() {
-            return;
-        }
-        let Some(AgentThreadEntry::ToolCall(call)) = self.entries.get_mut(ix) else {
-            return;
-        };
-        let summaries = call
-            .structured_content
-            .iter()
-            .map(|content| {
-                content_text(content, cx).is_some_and(|text| parse_amp_summary(&text).is_some())
-            })
-            .collect::<Vec<_>>();
-        let mut summaries = summaries.into_iter();
-        call.structured_content
-            .retain(|_| !summaries.next().unwrap_or(false));
-        call.structured_content.extend(cards);
-        cx.emit(AcpThreadEvent::EntryUpdated(ix));
-    }
 }
 
 /// The files a tool call edits, or nothing if it doesn't look like an edit.
-fn edited_paths(call: &ToolCall, cx: &gpui::App) -> Vec<PathBuf> {
+fn edited_paths(call: &ToolCall) -> Vec<PathBuf> {
     let diff_paths = call
         .content()
         .iter()
@@ -295,14 +225,7 @@ fn edited_paths(call: &ToolCall, cx: &gpui::App) -> Vec<PathBuf> {
             _ => None,
         })
         .collect::<Vec<_>>();
-    let patch_paths = patch_files(call, cx)
-        .into_iter()
-        .map(|file| file.path)
-        .collect::<Vec<_>>();
-    let is_edit = matches!(call.kind(), acp_v2::ToolKind::Edit)
-        || !diff_paths.is_empty()
-        || !patch_paths.is_empty();
-    if !is_edit {
+    if !matches!(call.kind(), acp_v2::ToolKind::Edit) && diff_paths.is_empty() {
         return Vec::new();
     }
 
@@ -311,7 +234,6 @@ fn edited_paths(call: &ToolCall, cx: &gpui::App) -> Vec<PathBuf> {
         .iter()
         .map(|location| location.path.clone())
         .chain(diff_paths)
-        .chain(patch_paths)
         .collect::<Vec<_>>();
 
     // Last resort: a path in the raw input. Only once the call is running, because some
@@ -331,10 +253,9 @@ fn edited_paths(call: &ToolCall, cx: &gpui::App) -> Vec<PathBuf> {
     paths
 }
 
-/// (old text, new text) pairs that describe the call's change to `path`.
-fn edit_pairs(call: &ToolCall, path: &PathBuf, cx: &gpui::App) -> Vec<(Option<String>, String)> {
-    let mut pairs = call
-        .content()
+/// (old text, new text) pairs from the agent's ACP diffs that describe its change to `path`.
+fn edit_pairs(call: &ToolCall, path: &PathBuf) -> Vec<(Option<String>, String)> {
+    call.content()
         .iter()
         .filter_map(|content| match content {
             ToolCallContent::LegacyDiff { source, .. } if &source.path == path => {
@@ -342,208 +263,22 @@ fn edit_pairs(call: &ToolCall, path: &PathBuf, cx: &gpui::App) -> Vec<(Option<St
             }
             _ => None,
         })
-        .collect::<Vec<_>>();
-    // Cards we built from patch text join all hunks into one snippet, which won't be found
-    // in the file. Use the separate hunks instead.
-    for file in patch_files(call, cx) {
-        if &file.path == path && file.kind == PatchFileKind::Update {
-            pairs.extend(
-                file.hunks
-                    .into_iter()
-                    .map(|hunk| (Some(hunk.old), hunk.new)),
-            );
-        }
-    }
-    pairs
+        .collect()
 }
 
-/// The plain text of a text content item.
-fn content_text(content: &ToolCallContent, cx: &gpui::App) -> Option<String> {
-    match content {
-        ToolCallContent::Text { fragments, .. } => Some(ToolCallText::join(fragments)),
-        ToolCallContent::ContentBlock { block, .. } => Some(block.to_markdown(cx).to_string()),
-        _ => None,
+/// Undo one agent edit on `base`: the text after the edit becomes the text before it.
+/// Agents report diffs differently (the whole file, a snippet, with or without the
+/// trailing newline, with CRLF line endings), so try each shape in turn.
+fn undo_snippet(base: &str, old: &str, new: &str) -> Option<String> {
+    if base == new {
+        return Some(old.to_string());
     }
-}
-
-/// Patches found in the tool call's input (apply_patch text) or output (Amp's JSON summary,
-/// or a plain unified diff).
-fn patch_files(call: &ToolCall, cx: &gpui::App) -> Vec<PatchFile> {
-    // The output describes what really happened, so prefer it to the input.
-    for content in call.content() {
-        let Some(text) = content_text(content, cx) else {
-            continue;
-        };
-        if let Some(diffs) = parse_amp_summary(&text) {
-            let files = diffs
-                .iter()
-                .flat_map(|diff| parse_patch(diff))
-                .collect::<Vec<_>>();
-            if !files.is_empty() {
-                return files;
-            }
-        }
-        if looks_like_patch(&text) {
-            let files = parse_patch(&text);
-            if !files.is_empty() {
-                return files;
-            }
-        }
-    }
-
-    let input_texts = match call.raw_input.as_ref() {
-        Some(serde_json::Value::String(text)) => vec![text.as_str()],
-        Some(serde_json::Value::Object(input)) => ["patchText", "patch", "input", "diff"]
-            .iter()
-            .filter_map(|key| input.get(*key).and_then(|value| value.as_str()))
-            .collect(),
-        _ => Vec::new(),
+    let replace_once = |old: &str, new: &str| {
+        (!new.is_empty() && base.matches(new).count() == 1).then(|| base.replacen(new, old, 1))
     };
-    for text in input_texts {
-        if looks_like_patch(text) {
-            let files = parse_patch(text);
-            if !files.is_empty() {
-                return files;
-            }
-        }
-    }
-    Vec::new()
-}
-
-/// Amp's edit result is a JSON string: `{summary, files: [{uri, type, diff}]}`.
-/// Returns the unified diffs it holds.
-fn parse_amp_summary(text: &str) -> Option<Vec<String>> {
-    let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
-    let files = value.get("files")?.as_array()?;
-    let diffs = files
-        .iter()
-        .filter_map(|file| file.get("diff")?.as_str().map(str::to_string))
-        .collect::<Vec<_>>();
-    (!diffs.is_empty()).then_some(diffs)
-}
-
-fn looks_like_patch(text: &str) -> bool {
-    text.contains("*** Begin Patch") || (text.contains("\n+++ ") && text.contains("\n@@"))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PatchFileKind {
-    Add,
-    Update,
-    Delete,
-}
-
-#[derive(Debug, PartialEq)]
-struct PatchFile {
-    path: PathBuf,
-    kind: PatchFileKind,
-    hunks: Vec<Hunk>,
-}
-
-/// One block of changed lines: the lines before (context and removed) and after (context
-/// and added), each ending with a newline.
-#[derive(Debug, Default, PartialEq)]
-struct Hunk {
-    old: String,
-    new: String,
-}
-
-/// Parses both the apply_patch format (`*** Update File: path`, used by Codex-style tools
-/// and Amp) and unified diffs (`--- a/path`, `+++ b/path`).
-fn parse_patch(text: &str) -> Vec<PatchFile> {
-    let mut files: Vec<PatchFile> = Vec::new();
-    let lines = text.lines().collect::<Vec<_>>();
-    let mut in_hunk = false;
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        i += 1;
-
-        let mut start_file = |path: &str, kind| {
-            files.push(PatchFile {
-                path: PathBuf::from(path.trim()),
-                kind,
-                hunks: Vec::new(),
-            });
-        };
-        if let Some(path) = line.strip_prefix("*** Update File: ") {
-            start_file(path, PatchFileKind::Update);
-            in_hunk = false;
-            continue;
-        }
-        if let Some(path) = line.strip_prefix("*** Add File: ") {
-            start_file(path, PatchFileKind::Add);
-            in_hunk = true;
-            continue;
-        }
-        if let Some(path) = line.strip_prefix("*** Delete File: ") {
-            start_file(path, PatchFileKind::Delete);
-            in_hunk = false;
-            continue;
-        }
-        // A unified diff file header: `--- old` followed by `+++ new`.
-        if let Some(old_path) = line.strip_prefix("--- ")
-            && let Some(new_path) = lines.get(i).and_then(|next| next.strip_prefix("+++ "))
-        {
-            i += 1;
-            let clean = |path: &str| {
-                let path = path.split('\t').next().unwrap_or(path).trim();
-                path.strip_prefix("a/")
-                    .or_else(|| path.strip_prefix("b/"))
-                    .unwrap_or(path)
-                    .to_string()
-            };
-            let (old_path, new_path) = (clean(old_path), clean(new_path));
-            if new_path == "/dev/null" {
-                start_file(&old_path, PatchFileKind::Delete);
-            } else if old_path == "/dev/null" {
-                start_file(&new_path, PatchFileKind::Add);
-            } else {
-                start_file(&new_path, PatchFileKind::Update);
-            }
-            in_hunk = false;
-            continue;
-        }
-        if line.starts_with("***") || line.starts_with("\\ ") {
-            // *** Begin Patch, *** End Patch, *** End of File, \ No newline at end of file
-            continue;
-        }
-        let Some(file) = files.last_mut() else {
-            continue;
-        };
-        if line.starts_with("@@") {
-            file.hunks.push(Hunk::default());
-            in_hunk = true;
-            continue;
-        }
-        if !in_hunk {
-            // Headers like `Index:`, `===`, `diff --git`, `index abc..def`.
-            continue;
-        }
-        if file.hunks.is_empty() {
-            file.hunks.push(Hunk::default());
-        }
-        let hunk = file.hunks.last_mut().unwrap();
-        let (prefix, rest) = line.split_at(line.len().min(1));
-        match prefix {
-            "+" => {
-                hunk.new.push_str(rest);
-                hunk.new.push('\n');
-            }
-            "-" => {
-                hunk.old.push_str(rest);
-                hunk.old.push('\n');
-            }
-            " " | "" => {
-                hunk.old.push_str(rest);
-                hunk.old.push('\n');
-                hunk.new.push_str(rest);
-                hunk.new.push('\n');
-            }
-            _ => in_hunk = false,
-        }
-    }
-    files
+    replace_once(old, new)
+        .or_else(|| replace_once(old.trim_end(), new.trim_end()))
+        .or_else(|| replace_once(&old.replace("\r\n", "\n"), &new.replace("\r\n", "\n")))
 }
 
 #[cfg(test)]
@@ -551,43 +286,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_amp_apply_patch() {
-        let files = parse_patch(
-            "*** Begin Patch\n*** Update File: /tmp/notes.md\n@@\n - first item\n+- second item\n*** End Patch",
-        );
+    fn undo_snippet_whole_file() {
         assert_eq!(
-            files,
-            vec![PatchFile {
-                path: PathBuf::from("/tmp/notes.md"),
-                kind: PatchFileKind::Update,
-                hunks: vec![Hunk {
-                    old: "- first item\n".into(),
-                    new: "- first item\n- second item\n".into(),
-                }],
-            }]
+            undo_snippet("a\nb\n", "a\n", "a\nb\n"),
+            Some("a\n".to_string())
         );
     }
 
     #[test]
-    fn parses_amp_unified_summary() {
-        let summary = r#"{"summary":"update","files":[{"uri":"file:///tmp/notes.md","type":"update","diff":"Index: /tmp/notes.md\n===================================================================\n--- /tmp/notes.md\n+++ /tmp/notes.md\n@@ -1,3 +1,4 @@\n # Notes\n \n - first item\n+- second item\n"}]}"#;
-        let diffs = parse_amp_summary(summary).unwrap();
-        let files = parse_patch(&diffs[0]);
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].path, PathBuf::from("/tmp/notes.md"));
-        assert_eq!(files[0].hunks[0].old, "# Notes\n\n- first item\n");
-        assert_eq!(files[0].hunks[0].new, "# Notes\n\n- first item\n- second item\n");
+    fn undo_snippet_exact_snippet() {
+        assert_eq!(
+            undo_snippet("one\ntwo changed\nthree\n", "two\n", "two changed\n"),
+            Some("one\ntwo\nthree\n".to_string())
+        );
     }
 
     #[test]
-    fn parses_git_diff_add_and_delete() {
-        let files = parse_patch(
-            "diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1 @@\n+fn main() {}\ndiff --git a/old.rs b/old.rs\n--- a/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
+    fn undo_snippet_trailing_whitespace() {
+        assert_eq!(
+            undo_snippet("one\ntwo changed\nthree\n", "two\n\n", "two changed\n\n"),
+            Some("one\ntwo\nthree\n".to_string())
         );
-        assert_eq!(files[0].path, PathBuf::from("new.rs"));
-        assert_eq!(files[0].kind, PatchFileKind::Add);
-        assert_eq!(files[0].hunks[0].new, "fn main() {}\n");
-        assert_eq!(files[1].path, PathBuf::from("old.rs"));
-        assert_eq!(files[1].kind, PatchFileKind::Delete);
+    }
+
+    #[test]
+    fn undo_snippet_crlf() {
+        assert_eq!(
+            undo_snippet(
+                "one\ntwo changed\nthree\n",
+                "one\r\ntwo\r\n",
+                "one\r\ntwo changed\r\n"
+            ),
+            Some("one\ntwo\nthree\n".to_string())
+        );
+    }
+
+    #[test]
+    fn undo_snippet_not_found_or_ambiguous() {
+        assert_eq!(undo_snippet("x\nx\n", "y", "x"), None);
+        assert_eq!(undo_snippet("abc", "y", "zzz"), None);
+        assert_eq!(undo_snippet("abc", "y", ""), None);
     }
 }
