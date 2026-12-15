@@ -1929,9 +1929,11 @@ impl Sidebar {
                     }
                 }
 
-                // Zzed: only the current checkout's threads, unless "show all" is on.
+                // Zzed: only the current checkout's threads, unless "show all" is on,
+                // and never ephemeral tab threads.
                 threads.retain(|thread| {
-                    zzed_worktree_filter::keeps(
+                    !agent_ui::zzed_thread_tab::is_ephemeral(thread.metadata.thread_id, cx)
+                        && zzed_worktree_filter::keeps(
                         zzed_current_checkout.as_ref(),
                         thread.metadata.folder_paths(),
                         zzed_worktree_filter::is_active_thread(

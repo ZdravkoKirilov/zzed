@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use acp_thread::{AcpThread, AcpThreadEvent};
 use anyhow::{Context as _, Result};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use editor::{Editor, EditorEvent, actions::SelectAll};
 use gpui::{
     Action, AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle,
@@ -23,10 +23,13 @@ use project::{AgentId, Project};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use ui::{
-    ActiveTheme as _, Color, ContextMenu, ContextMenuEntry, FluentBuilder as _, Icon, IconName,
-    InteractiveElement as _, Label, LabelCommon as _,
+    ActiveTheme as _, ButtonCommon as _, Clickable as _, Color, ContextMenu, ContextMenuEntry,
+    FluentBuilder as _, Icon, IconButton, IconName, IconSize, InteractiveElement as _, Label,
+    LabelCommon as _, Tooltip, h_flex,
 };
+use util::ResultExt as _;
 use workspace::item::{Item, ItemEvent, SerializableItem, TabContentParams};
+use workspace::notifications::NotificationId;
 use workspace::{
     ItemId, SaveIntent, Workspace, WorkspaceId, ZzedNewItemMenuExtension, delete_unloaded_items,
 };
@@ -45,6 +48,9 @@ actions!(
         MoveThreadToPanel,
         /// Renames the agent thread shown in this tab.
         RenameThreadTab,
+        /// Switches the thread in this tab between kept (listed in the sidebar
+        /// and history) and ephemeral (hidden, deleted when its tab closes).
+        ToggleKeepThread,
     ]
 );
 
@@ -59,11 +65,35 @@ pub struct NewThreadInTab {
     pub agent: Option<SharedString>,
 }
 
+/// Starts a new ephemeral agent thread in a center tab: it stays out of the
+/// sidebar and history, and is deleted when its tab is closed.
+#[derive(Clone, Default, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = agent)]
+#[serde(deny_unknown_fields)]
+pub struct NewEphemeralThreadInTab {
+    /// The agent id, e.g. "zed-agent" or an external agent's id. Defaults to
+    /// the agent selected in the agent panel.
+    #[serde(default)]
+    pub agent: Option<SharedString>,
+}
+
+/// How long a closed ephemeral thread can be brought back before it's deleted.
+/// A little longer than the toast, so Undo can't race the deletion.
+const DISCARD_DELAY: Duration = Duration::from_secs(6);
+
 const PANEL_WAIT_INTERVAL: Duration = Duration::from_millis(100);
 const PANEL_WAIT_ATTEMPTS: usize = 300;
 
 pub(super) fn init(cx: &mut App) {
     cx.set_global(ZzedThreadTabRegistry::default());
+    let ephemeral_ids = persistence::ZzedThreadTabDb::global(cx)
+        .ephemeral_thread_ids()
+        .log_err()
+        .unwrap_or_default();
+    cx.set_global(ZzedEphemeralThreads {
+        ids: ephemeral_ids.into_iter().collect(),
+        pending_discards: HashMap::default(),
+    });
     workspace::register_serializable_item::<ZzedThreadTab>(cx);
     cx.set_global(ZzedNewItemMenuExtension(Rc::new(extend_new_item_menu)));
     cx.observe_new(
@@ -76,7 +106,10 @@ pub(super) fn init(cx: &mut App) {
                     move_active_tab_to_panel(workspace, window, cx);
                 })
                 .register_action(|workspace, action: &NewThreadInTab, window, cx| {
-                    new_thread_in_tab(workspace, action, window, cx);
+                    new_thread_in_tab(workspace, action.agent.clone(), false, window, cx);
+                })
+                .register_action(|workspace, action: &NewEphemeralThreadInTab, window, cx| {
+                    new_thread_in_tab(workspace, action.agent.clone(), true, window, cx);
                 });
         },
     )
@@ -106,27 +139,7 @@ fn extend_new_item_menu(
     let registry_store = project::AgentRegistryStore::try_global(cx);
     let registry_store = registry_store.as_ref().map(|store| store.read(cx));
 
-    let entry_for = |agent: Agent, label: SharedString| {
-        // The selected agent's entry carries the argument-less action, so the
-        // menu shows its keybinding.
-        let action = if agent == selected_agent {
-            NewThreadInTab::default()
-        } else {
-            NewThreadInTab {
-                agent: Some(agent.id().0),
-            }
-        };
-        ContextMenuEntry::new(label)
-            .action(action.boxed_clone())
-            .handler(move |window, cx| window.dispatch_action(action.boxed_clone(), cx))
-            .icon_color(Color::Muted)
-    };
-
-    let mut menu = menu
-        .separator()
-        .header("New Agent Thread in Tab")
-        .item(entry_for(Agent::NativeAgent, "Zed Agent".into()).icon(IconName::ZedAgent));
-
+    let mut agents = vec![(Agent::NativeAgent, SharedString::from("Zed Agent"), None)];
     let external_agents = agent_server_store
         .external_agents()
         .map(|agent_id| {
@@ -148,36 +161,218 @@ fn extend_new_item_menu(
         .sorted_unstable_by_key(|(_, display_name, _)| display_name.to_lowercase())
         .collect::<Vec<_>>();
 
-    for (agent_id, display_name, icon_path) in external_agents {
-        let entry = entry_for(Agent::from(agent_id), display_name);
-        let entry = match icon_path {
-            Some(icon_path) => entry.custom_icon_svg(icon_path),
-            None => entry.icon(IconName::Sparkle),
+    agents.extend(
+        external_agents
+            .into_iter()
+            .map(|(agent_id, display_name, icon_path)| {
+                (Agent::from(agent_id), display_name, Some(icon_path))
+            }),
+    );
+
+    let mut menu = menu.separator().header("New Agent Thread in Tab");
+    for (agent, label, icon_path) in &agents {
+        // The selected agent's entry carries the argument-less action, so the
+        // menu shows its keybinding.
+        let action = if *agent == selected_agent {
+            NewThreadInTab::default()
+        } else {
+            NewThreadInTab {
+                agent: Some(agent.id().0),
+            }
         };
-        menu = menu.item(entry);
+        menu = menu.item(new_thread_menu_entry(
+            label.clone(),
+            icon_path.clone(),
+            action.boxed_clone(),
+        ));
     }
-    menu
+    menu.submenu(
+        "New Ephemeral Thread in Tab",
+        move |mut menu, _window, _cx| {
+            for (agent, label, icon_path) in &agents {
+                let action = if *agent == selected_agent {
+                    NewEphemeralThreadInTab::default()
+                } else {
+                    NewEphemeralThreadInTab {
+                        agent: Some(agent.id().0),
+                    }
+                };
+                menu = menu.item(new_thread_menu_entry(
+                    label.clone(),
+                    icon_path.clone(),
+                    action.boxed_clone(),
+                ));
+            }
+            menu
+        },
+    )
+}
+
+/// `icon_path` is `None` for Zed Agent and `Some(None)` for an external agent
+/// without an icon of its own.
+fn new_thread_menu_entry(
+    label: SharedString,
+    icon_path: Option<Option<SharedString>>,
+    action: Box<dyn Action>,
+) -> ContextMenuEntry {
+    let entry = ContextMenuEntry::new(label)
+        .action(action.boxed_clone())
+        .handler(move |window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        .icon_color(Color::Muted);
+    match icon_path {
+        None => entry.icon(IconName::ZedAgent),
+        Some(Some(icon_path)) => entry.custom_icon_svg(icon_path),
+        Some(None) => entry.icon(IconName::Sparkle),
+    }
 }
 
 fn new_thread_in_tab(
     workspace: &mut Workspace,
-    action: &NewThreadInTab,
+    agent: Option<SharedString>,
+    ephemeral: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
     let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
         return;
     };
-    let agent = action
-        .agent
-        .clone()
-        .map(|agent_id| Agent::from(AgentId::new(agent_id)));
+    let agent = agent.map(|agent_id| Agent::from(AgentId::new(agent_id)));
     let Some(conversation_view) = panel.update(cx, |panel, cx| {
         panel.zzed_new_conversation_view(agent, window, cx)
     }) else {
         return;
     };
+    if ephemeral {
+        let thread_id = conversation_view.read(cx).thread_id;
+        set_ephemeral(thread_id, true, cx);
+    }
     add_tab(workspace, conversation_view, window, cx);
+}
+
+/// Threads that live only in a tab: hidden from the sidebar and history, and
+/// deleted when the tab closes. The flag is stored in a Zzed table rather than
+/// in upstream's thread metadata.
+struct ZzedEphemeralThreads {
+    ids: HashSet<ThreadId>,
+    /// Closed ephemeral threads still inside their Undo window.
+    pending_discards: HashMap<ThreadId, PendingDiscard>,
+}
+
+struct PendingDiscard {
+    conversation_view: Entity<ConversationView>,
+    _delete_task: Task<()>,
+}
+
+impl Global for ZzedEphemeralThreads {}
+
+pub fn is_ephemeral(thread_id: ThreadId, cx: &App) -> bool {
+    cx.try_global::<ZzedEphemeralThreads>()
+        .is_some_and(|threads| threads.ids.contains(&thread_id))
+}
+
+fn set_ephemeral(thread_id: ThreadId, ephemeral: bool, cx: &mut App) {
+    let Some(threads) = cx.try_global::<ZzedEphemeralThreads>() else {
+        return;
+    };
+    if threads.ids.contains(&thread_id) == ephemeral {
+        return;
+    }
+    let threads = cx.global_mut::<ZzedEphemeralThreads>();
+    if ephemeral {
+        threads.ids.insert(thread_id);
+    } else {
+        threads.ids.remove(&thread_id);
+    }
+    let db = persistence::ZzedThreadTabDb::global(cx);
+    cx.background_spawn(async move {
+        if ephemeral {
+            db.mark_thread_ephemeral(thread_id).await
+        } else {
+            db.unmark_thread_ephemeral(thread_id).await
+        }
+    })
+    .detach_and_log_err(cx);
+    // The sidebar and history rebuild when the metadata store notifies.
+    if let Some(store) = ThreadMetadataStore::try_global(cx) {
+        store.update(cx, |_, cx| cx.notify());
+    }
+}
+
+/// Called when an ephemeral thread's tab is closed: keeps the thread alive for
+/// a few seconds behind an Undo toast, then deletes it.
+fn schedule_discard(
+    workspace: Entity<Workspace>,
+    thread_id: ThreadId,
+    conversation_view: Entity<ConversationView>,
+    cx: &mut App,
+) {
+    struct EphemeralThreadDiscarded;
+
+    let delete_task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(DISCARD_DELAY).await;
+        cx.update(|cx| discard_thread(thread_id, cx));
+    });
+    cx.global_mut::<ZzedEphemeralThreads>()
+        .pending_discards
+        .insert(
+            thread_id,
+            PendingDiscard {
+                conversation_view,
+                _delete_task: delete_task,
+            },
+        );
+
+    let weak_workspace = workspace.downgrade();
+    let toast = workspace::Toast::new(
+        NotificationId::composite::<EphemeralThreadDiscarded>(thread_id.to_key_string()),
+        "Ephemeral thread discarded",
+    )
+    .on_click("Undo", move |window, cx| {
+        let Some(pending) = cx
+            .global_mut::<ZzedEphemeralThreads>()
+            .pending_discards
+            .remove(&thread_id)
+        else {
+            return;
+        };
+        weak_workspace
+            .update(cx, |workspace, cx| {
+                add_tab(workspace, pending.conversation_view, window, cx);
+            })
+            .ok();
+    })
+    .autohide();
+    workspace.update(cx, |workspace, cx| workspace.show_toast(toast, cx));
+}
+
+/// Deletes a closed ephemeral thread: the agent's own session where the agent
+/// supports deleting sessions (Zed Agent does), and Zzed's metadata row.
+fn discard_thread(thread_id: ThreadId, cx: &mut App) {
+    let Some(pending) = cx
+        .global_mut::<ZzedEphemeralThreads>()
+        .pending_discards
+        .remove(&thread_id)
+    else {
+        return;
+    };
+    if let Some(thread) = pending.conversation_view.read(cx).root_thread(cx) {
+        let (session_id, connection) = {
+            let thread = thread.read(cx);
+            (thread.session_id().clone(), thread.connection().clone())
+        };
+        if let Some(session_list) = connection
+            .session_list(cx)
+            .filter(|session_list| session_list.supports_delete())
+        {
+            session_list
+                .delete_session(&session_id, cx)
+                .detach_and_log_err(cx);
+        }
+    }
+    if let Some(store) = ThreadMetadataStore::try_global(cx) {
+        store.update(cx, |store, cx| store.delete(thread_id, cx));
+    }
+    set_ephemeral(thread_id, false, cx);
 }
 
 /// Where each tabbed thread is shown, keyed by thread id. Kept as a global so
@@ -304,6 +499,8 @@ fn move_tab_to_panel(
         (tab.thread_id, tab.conversation_view.clone())
     };
     unregister_tab(thread_id, tab.entity_id(), cx);
+    // The panel has no discard-on-close, so a thread moved there is kept.
+    set_ephemeral(thread_id, false, cx);
 
     let close_task = pane.update(cx, |pane, cx| {
         pane.close_item_by_id(tab.entity_id(), SaveIntent::Skip, window, cx)
@@ -506,6 +703,15 @@ impl ZzedThreadTab {
     }
 }
 
+impl ZzedThreadTab {
+    fn toggle_keep(&mut self, _: &ToggleKeepThread, _window: &mut Window, cx: &mut Context<Self>) {
+        let ephemeral = is_ephemeral(self.thread_id, cx);
+        set_ephemeral(self.thread_id, !ephemeral, cx);
+        cx.emit(ItemEvent::UpdateTab);
+        cx.notify();
+    }
+}
+
 impl EventEmitter<ItemEvent> for ZzedThreadTab {}
 
 impl Focusable for ZzedThreadTab {
@@ -519,6 +725,7 @@ impl Render for ZzedThreadTab {
         div()
             .key_context("ZzedThreadTab")
             .on_action(cx.listener(Self::start_renaming))
+            .on_action(cx.listener(Self::toggle_keep))
             .on_action(cx.listener(|this, _: &MoveThreadToPanel, window, cx| {
                 Self::move_to_panel(this.workspace.clone(), cx.entity(), window, cx)
             }))
@@ -538,6 +745,7 @@ impl Item for ZzedThreadTab {
     fn tab_content(&self, params: TabContentParams, _window: &Window, cx: &App) -> AnyElement {
         let self_handle = self.self_handle.clone();
         let workspace = self.workspace.clone();
+        let ephemeral = is_ephemeral(self.thread_id, cx);
         div()
             .relative()
             // An inactive tab's content isn't rendered, so the tab itself
@@ -553,16 +761,49 @@ impl Item for ZzedThreadTab {
                         .ok();
                 }
             })
-            .on_action(move |_: &MoveThreadToPanel, window, cx| {
-                if let Some(tab) = self_handle.upgrade() {
-                    Self::move_to_panel(workspace.clone(), tab, window, cx);
+            .on_action({
+                let self_handle = self_handle.clone();
+                move |action: &ToggleKeepThread, window, cx| {
+                    self_handle
+                        .update(cx, |this, cx| this.toggle_keep(action, window, cx))
+                        .ok();
+                }
+            })
+            .on_action({
+                let self_handle = self_handle.clone();
+                move |_: &MoveThreadToPanel, window, cx| {
+                    if let Some(tab) = self_handle.upgrade() {
+                        Self::move_to_panel(workspace.clone(), tab, window, cx);
+                    }
                 }
             })
             .child(
-                Label::new(self.title.clone())
-                    .single_line()
-                    .color(params.text_color())
-                    .when(self.rename_editor.is_some(), |label| label.alpha(0.)),
+                h_flex()
+                    .gap_1()
+                    .when(ephemeral, |this| {
+                        this.child(
+                            IconButton::new("zzed-keep-thread", IconName::CountdownTimer)
+                                .icon_size(IconSize::XSmall)
+                                .icon_color(Color::Muted)
+                                .tooltip(Tooltip::text(
+                                    "Ephemeral: deleted when this tab closes. Click to keep it.",
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    self_handle
+                                        .update(cx, |this, cx| {
+                                            this.toggle_keep(&ToggleKeepThread, window, cx)
+                                        })
+                                        .ok();
+                                }),
+                        )
+                    })
+                    .child(
+                        Label::new(self.title.clone())
+                            .single_line()
+                            .color(params.text_color())
+                            .when(ephemeral, |label| label.italic())
+                            .when(self.rename_editor.is_some(), |label| label.alpha(0.)),
+                    ),
             )
             .when_some(self.rename_editor.clone(), |this, editor| {
                 let confirm_handle = self.self_handle.clone();
@@ -593,10 +834,16 @@ impl Item for ZzedThreadTab {
     fn tab_extra_context_menu_actions(
         &self,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Vec<(SharedString, Box<dyn Action>)> {
+        let keep_label = if is_ephemeral(self.thread_id, cx) {
+            "Keep Thread"
+        } else {
+            "Make Ephemeral"
+        };
         vec![
             ("Rename".into(), Box::new(RenameThreadTab)),
+            (keep_label.into(), Box::new(ToggleKeepThread)),
             ("Move to Agent Panel".into(), Box::new(MoveThreadToPanel)),
         ]
     }
@@ -668,7 +915,9 @@ impl Item for ZzedThreadTab {
                         registry.tabs.remove(&thread_id);
                     }
                 }
-                if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
+                if is_ephemeral(thread_id, cx) {
+                    schedule_discard(workspace, thread_id, conversation_view, cx);
+                } else if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
                     panel.update(cx, |panel, cx| {
                         panel.zzed_adopt_closed_tab_thread(conversation_view, cx)
                     });
@@ -952,6 +1201,11 @@ mod persistence {
                 ) STRICT;
             ),
             sql!(ALTER TABLE zzed_thread_tabs ADD COLUMN agent_id TEXT;),
+            sql!(
+                CREATE TABLE zzed_ephemeral_threads (
+                    thread_id BLOB NOT NULL PRIMARY KEY
+                ) STRICT;
+            ),
         ];
     }
 
@@ -967,6 +1221,24 @@ mod persistence {
             ) -> Result<()> {
                 INSERT OR REPLACE INTO zzed_thread_tabs(item_id, workspace_id, thread_id, agent_id)
                 VALUES (?, ?, ?, ?)
+            }
+        }
+
+        query! {
+            pub fn ephemeral_thread_ids() -> Result<Vec<ThreadId>> {
+                SELECT thread_id FROM zzed_ephemeral_threads
+            }
+        }
+
+        query! {
+            pub async fn mark_thread_ephemeral(thread_id: ThreadId) -> Result<()> {
+                INSERT OR IGNORE INTO zzed_ephemeral_threads(thread_id) VALUES (?)
+            }
+        }
+
+        query! {
+            pub async fn unmark_thread_ephemeral(thread_id: ThreadId) -> Result<()> {
+                DELETE FROM zzed_ephemeral_threads WHERE thread_id = ?
             }
         }
 

@@ -287,6 +287,8 @@ impl ThreadsArchiveView {
                 ThreadFilter::All => true,
                 ThreadFilter::ArchivedOnly => t.archived,
             })
+            // Zzed: ephemeral tab threads stay out of history.
+            .filter(|t| !crate::zzed_thread_tab::is_ephemeral(t.thread_id, cx))
             .sorted_by_cached_key(|t| t.created_at.unwrap_or(t.updated_at))
             .rev()
             .cloned()
