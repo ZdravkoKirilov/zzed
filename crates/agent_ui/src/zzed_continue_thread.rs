@@ -399,7 +399,7 @@ fn continue_thread(
             })?;
             let transcript = transcript.await;
             let blocks = match summarize(&provider, &model, &transcript, cx).await {
-                Ok(summary) => continuation_blocks(&source, CONTINUE_FROM_SUMMARY, summary),
+                Ok(summary) => summary_blocks(&source, summary),
                 Err(error) => {
                     log::warn!("handoff summary failed: {error:#}");
                     cx.update(|_, cx| {
@@ -421,8 +421,6 @@ fn continue_thread(
 }
 
 const CONTINUE_FROM_THREAD: &str = "Continue from this earlier thread:\n\n";
-const CONTINUE_FROM_SUMMARY: &str =
-    "Continue from this earlier thread (attached as a handoff summary):\n\n";
 
 fn continuation_blocks(
     source: &ContinueSource,
@@ -437,6 +435,21 @@ fn continuation_blocks(
                 context, link,
             )),
         )),
+    ]
+}
+
+/// The summary goes in as plain text, so it can be read and edited before
+/// sending. The thread is only linked: a link chip doesn't carry the
+/// transcript, so it isn't sent twice.
+fn summary_blocks(source: &ContinueSource, summary: String) -> Vec<acp::ContentBlock> {
+    let link = thread_reference_link(source.session_id.clone(), source.title.clone());
+    vec![
+        acp::ContentBlock::Text(acp::TextContent::new("Continue from ".to_string())),
+        acp::ContentBlock::ResourceLink(acp::ResourceLink::new(source.title.to_string(), link)),
+        acp::ContentBlock::Text(acp::TextContent::new(format!(
+            ". Handoff summary:\n\n{}\n",
+            summary.trim()
+        ))),
     ]
 }
 

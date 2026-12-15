@@ -218,7 +218,9 @@ fn open_mention_uri(
             reveal_in_project_panel(workspace, abs_path, cx);
         }
         MentionUri::Thread { id, name } => {
-            open_thread(workspace, id, name, window, cx);
+            // Zzed: preview the transcript the chip sends, for any agent's
+            // thread, rather than opening the thread (Zed Agent only).
+            crate::zzed_thread_reference::open_transcript_preview(workspace, id, name, window, cx);
         }
         MentionUri::Skill {
             skill_file_path, ..
@@ -383,6 +385,8 @@ fn reveal_in_project_panel(
     });
 }
 
+// Zzed: unused while thread chips open a transcript preview instead.
+#[allow(dead_code)]
 fn open_thread(
     workspace: &mut Workspace,
     id: acp::SessionId,

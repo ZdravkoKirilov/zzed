@@ -10,9 +10,16 @@ use agent::ThreadStore;
 use agent_client_protocol::v2::schema as acp;
 use anyhow::{Context as _, Result};
 use collections::HashMap;
+use editor::Editor;
 use fs::Fs;
-use gpui::{App, AsyncApp, Entity, EntityId, Global, SharedString, Task, WeakEntity};
+use gpui::{
+    App, AppContext as _, AsyncApp, Context, Entity, EntityId, Global, SharedString, Task,
+    TaskExt as _, WeakEntity, Window,
+};
+use multi_buffer::MultiBuffer;
 use project::Project;
+use util::ResultExt as _;
+use workspace::Workspace;
 
 use crate::Agent;
 use crate::agent_connection_store::AgentConnectionStore;
@@ -138,6 +145,48 @@ async fn load_transcript(
         .await
         .context("loading the session")?;
     Ok(thread.read_with(cx, |thread, cx| thread.zzed_condensed_transcript(cx)))
+}
+
+/// Opens a read-only tab with the transcript a reference to this thread
+/// sends, built the same way as when sending.
+pub(crate) fn open_transcript_preview(
+    workspace: &mut Workspace,
+    session_id: acp::SessionId,
+    name: String,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    let transcript = thread_transcript(&session_id, &project.downgrade(), cx)
+        .unwrap_or_else(|| Task::ready(format!("[Thread \"{name}\" could not be found]")));
+    let markdown_language = workspace
+        .app_state()
+        .languages
+        .language_for_name("Markdown");
+    let title = format!("Transcript: {name}");
+    cx.spawn_in(window, async move |workspace, cx| {
+        let transcript = transcript.await;
+        let markdown_language = markdown_language.await.log_err();
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.create_buffer(markdown_language, false, cx)
+            })
+            .await?;
+        buffer.update(cx, |buffer, cx| {
+            buffer.set_text(transcript, cx);
+            buffer.set_capability(language::Capability::ReadOnly, cx);
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title.clone()));
+            let editor = cx.new(|cx| {
+                let mut editor = Editor::for_multibuffer(buffer, Some(project.clone()), window, cx);
+                editor.set_breadcrumb_header(title);
+                editor
+            });
+            workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+        })
+    })
+    .detach_and_log_err(cx);
 }
 
 fn text_mention(content: String) -> Mention {

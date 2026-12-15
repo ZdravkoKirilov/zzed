@@ -430,6 +430,8 @@ impl MentionUri {
             MentionUri::Skill {
                 skill_file_path, ..
             } => Some(skill_file_path.to_string_lossy().into_owned().into()),
+            // Zzed: clicking a thread chip previews what it sends.
+            MentionUri::Thread { .. } => Some("Click to preview".into()),
             _ => None,
         }
     }
