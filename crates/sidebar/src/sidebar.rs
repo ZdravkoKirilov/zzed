@@ -6882,7 +6882,7 @@ impl Sidebar {
                             let title = markdown_title.clone().unwrap_or_default();
                             move |_window, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    agent_ui::zzed_thread_reference::thread_reference_link(
+                                    agent_ui::zzed_thread_reference::thread_reference_markdown(
                                         session_id.clone(),
                                         title.clone(),
                                     ),

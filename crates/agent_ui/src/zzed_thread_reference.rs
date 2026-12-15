@@ -13,13 +13,13 @@ use anyhow::{Context as _, Result};
 use collections::HashMap;
 use editor::Editor;
 use fs::Fs;
+use futures::FutureExt as _;
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EntityId, Global, SharedString, Task,
     TaskExt as _, WeakEntity, Window,
 };
 use multi_buffer::MultiBuffer;
 use project::Project;
-use futures::FutureExt as _;
 use util::ResultExt as _;
 use workspace::Workspace;
 
@@ -45,7 +45,31 @@ pub(crate) fn register_connection_store(
     stores.0.insert(project.entity_id(), store.downgrade());
 }
 
-/// The link "Copy Thread Reference" puts on the clipboard.
+/// What "Copy Thread Reference" puts on the clipboard: a `[@title](uri)`
+/// mention link, which the message editor turns into a chip when pasted.
+pub fn thread_reference_markdown(session_id: acp::SessionId, title: SharedString) -> String {
+    MentionUri::Thread {
+        id: session_id,
+        name: title.to_string(),
+    }
+    .as_link()
+    .to_string()
+}
+
+/// A pasted bare `zed:///agent/thread/...` link, as a mention link, so it
+/// becomes a chip like a copied reference does.
+pub(crate) fn bare_thread_uri_as_mention_link(text: &str) -> Option<String> {
+    let text = text.trim();
+    if !text.starts_with("zed:///agent/thread/") || text.contains(char::is_whitespace) {
+        return None;
+    }
+    match MentionUri::parse(text, util::paths::PathStyle::local()).ok()? {
+        thread @ MentionUri::Thread { .. } => Some(thread.as_link().to_string()),
+        _ => None,
+    }
+}
+
+/// The thread's mention URI.
 pub fn thread_reference_link(session_id: acp::SessionId, title: SharedString) -> String {
     MentionUri::Thread {
         id: session_id,
@@ -231,5 +255,24 @@ fn text_mention(content: String) -> Mention {
     Mention::Text {
         content,
         tracked_buffers: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_thread_uri_becomes_mention_link() {
+        let uri = thread_reference_link(acp::SessionId::new("abc-123"), "Tell me a joke".into());
+        let link = bare_thread_uri_as_mention_link(&format!("  {uri}\n"))
+            .expect("a thread URI should convert");
+        assert_eq!(
+            link,
+            thread_reference_markdown(acp::SessionId::new("abc-123"), "Tell me a joke".into())
+        );
+        assert!(link.starts_with("[@Tell me a joke]("));
+        assert!(bare_thread_uri_as_mention_link(&format!("see {uri}")).is_none());
+        assert!(bare_thread_uri_as_mention_link("zed:///agent/pasted-image").is_none());
     }
 }

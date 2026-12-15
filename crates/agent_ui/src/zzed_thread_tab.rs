@@ -832,7 +832,7 @@ impl ZzedThreadTab {
         };
         let session_id = root_thread.read(cx).session_id().clone();
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-            crate::zzed_thread_reference::thread_reference_link(session_id, self.title.clone()),
+            crate::zzed_thread_reference::thread_reference_markdown(session_id, self.title.clone()),
         ));
     }
 }

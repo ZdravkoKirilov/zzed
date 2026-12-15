@@ -1272,6 +1272,10 @@ impl MessageEditor {
             ClipboardEntry::String(text) => Some(text.text().to_string()),
             _ => None,
         });
+        // Zzed: a bare thread link becomes a chip, like a `[@title](uri)` link.
+        let clipboard_text = clipboard_text.map(|text| {
+            crate::zzed_thread_reference::bare_thread_uri_as_mention_link(&text).unwrap_or(text)
+        });
         if let Some(clipboard_text) = clipboard_text.as_deref() {
             if clipboard_text.contains("[@") {
                 let selections_before = self.editor.update(cx, |editor, cx| {
