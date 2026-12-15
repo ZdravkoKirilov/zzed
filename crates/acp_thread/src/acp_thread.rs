@@ -11,12 +11,13 @@ pub mod notices;
 pub mod prompt_capabilities;
 pub mod subagents;
 mod zzed_external_edits;
+mod zzed_file_checkpoints;
 mod zzed_transcript;
 pub use zzed_transcript::{ZZED_MAX_TRANSCRIPT_BYTES, zzed_live_thread};
 mod submission;
 mod terminal;
 pub use ::terminal::HeadlessTerminal;
-use action_log::{ActionLog, ActionLogTelemetry};
+use action_log::{ActionLog, ActionLogTelemetry, CheckpointId};
 use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
@@ -337,6 +338,8 @@ pub struct UserMessage {
     pub is_optimistic: bool,
     pub content: MessageContent,
     pub indented: bool,
+    /// Zzed: restoring this puts back the files agents changed after this message.
+    pub checkpoint: Option<CheckpointId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5730,7 +5733,9 @@ impl AcpThread {
                         is_optimistic: false,
                         content: MessageContent::default(),
                         indented: false,
+                        checkpoint: None,
                     }));
+                self.zzed_begin_checkpoint(entry_index, cx);
                 Ok(MessageLocation::User { entry_index })
             }
             MessageKind::Session => {
@@ -5893,6 +5898,7 @@ impl AcpThread {
                     is_optimistic,
                     content,
                     indented,
+                    checkpoint: None,
                 }),
                 cx,
             );
@@ -6169,7 +6175,11 @@ impl AcpThread {
 
     fn push_entry(&mut self, entry: AgentThreadEntry, cx: &mut Context<Self>) {
         self.flush_streaming_text(cx);
+        let is_user_message = matches!(entry, AgentThreadEntry::UserMessage(_));
         self.entries.push(entry);
+        if is_user_message {
+            self.zzed_begin_checkpoint(self.entries.len() - 1, cx);
+        }
         cx.emit(AcpThreadEvent::NewEntry);
     }
 
@@ -7692,6 +7702,7 @@ impl AcpThread {
                             is_optimistic: true,
                             content: block,
                             indented: false,
+                            checkpoint: None,
                         }),
                         cx,
                     );
@@ -8244,6 +8255,20 @@ impl AcpThread {
         let telemetry = ActionLogTelemetry::from(&*self);
         cx.spawn(async move |this, cx| {
             cx.update(|cx| truncate.run(client_id.clone(), cx)).await?;
+            let checkpoint = this.update(cx, |this, cx| {
+                this.user_message_mut(&client_id)
+                    .and_then(|(_, message)| message.checkpoint)
+                    .filter(|checkpoint| this.action_log.read(cx).has_checkpoint(*checkpoint))
+            })?;
+            if let Some(checkpoint) = checkpoint {
+                // Zzed: put back every file changed since this message, including edits the
+                // user already kept, instead of only rejecting edits still under review.
+                let restore = this.update(cx, |this, cx| {
+                    this.action_log
+                        .update(cx, |log, cx| log.restore_checkpoint(checkpoint, cx))
+                })?;
+                restore.await?;
+            }
             this.update(cx, |this, cx| {
                 this.flush_streaming_text(cx);
                 if let Some((ix, _)) = this.user_message_mut(&client_id) {
@@ -8267,9 +8292,13 @@ impl AcpThread {
                         }
                     }
                 }
-                this.action_log().update(cx, |action_log, cx| {
-                    action_log.reject_all_edits(Some(telemetry), cx)
-                })
+                if checkpoint.is_some() {
+                    Task::ready(())
+                } else {
+                    this.action_log().update(cx, |action_log, cx| {
+                        action_log.reject_all_edits(Some(telemetry), cx)
+                    })
+                }
             })?
             .await;
             Ok(())
@@ -8898,7 +8927,7 @@ mod tests {
     use settings::SettingsStore;
     use std::{
         any::Any,
-        cell::RefCell,
+        cell::{Cell, RefCell},
         path::Path,
         rc::Rc,
         sync::atomic::{AtomicBool, Ordering::SeqCst},
@@ -22247,6 +22276,99 @@ mod tests {
     ///
     /// Reproduces issue #35142: When the thread is rewound, any terminal processes
     /// that were started after that message should be terminated.
+    #[gpui::test]
+    async fn test_rewind_and_restore_checkpoint_put_files_back(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/tmp"), json!({"foo": "original\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/tmp").as_ref()], cx).await;
+        let turn = Rc::new(Cell::new(0));
+        let connection = Rc::new(FakeAgentConnection::new().on_user_message({
+            let turn = turn.clone();
+            move |_, thread, mut cx| {
+                turn.set(turn.get() + 1);
+                let content = format!("turn {}", turn.get());
+                async move {
+                    thread
+                        .update(&mut cx, |thread, cx| {
+                            thread.write_text_file(path!("/tmp/foo").into(), content, cx)
+                        })
+                        .unwrap()
+                        .await
+                        .unwrap();
+                    Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn))
+                }
+                .boxed_local()
+            }
+        }));
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/tmp"))]), cx)
+            })
+            .await
+            .unwrap();
+        let foo = || async {
+            project::Fs::load(&*fs, Path::new(path!("/tmp/foo")))
+                .await
+                .unwrap()
+        };
+
+        for message in ["first", "second", "third"] {
+            thread
+                .update(cx, |thread, cx| thread.send(vec![message.into()], cx))
+                .await
+                .unwrap();
+            // Kept edits are put back too.
+            thread.update(cx, |thread, cx| {
+                thread
+                    .action_log()
+                    .update(cx, |log, cx| log.keep_all_edits(None, cx))
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(foo().await, "turn 3\n");
+
+        let user_message_ids = thread.read_with(cx, |thread, _| {
+            thread
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, entry)| Some((ix, entry.user_message()?.client_id.clone()?)))
+                .collect::<Vec<_>>()
+        });
+        let (_, third_message_id) = user_message_ids[2].clone();
+        thread
+            .update(cx, |thread, cx| thread.rewind(third_message_id, cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(foo().await, "turn 2\n");
+
+        // Restoring without rewinding keeps the conversation.
+        let (first_message_ix, _) = user_message_ids[0].clone();
+        let entry_count = thread.read_with(cx, |thread, _| thread.entries.len());
+        let restored = thread
+            .update(cx, |thread, cx| {
+                thread.restore_checkpoint(first_message_ix, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(restored, 1);
+        assert_eq!(foo().await, "original\n");
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.entries.len()),
+            entry_count
+        );
+        assert!(thread.read_with(cx, |thread, cx| {
+            thread
+                .checkpoint_changed_files(first_message_ix, cx)
+                .is_empty()
+        }));
+    }
+
     #[gpui::test]
     async fn test_rewind_kills_terminal(cx: &mut TestAppContext) {
         init_test(cx);

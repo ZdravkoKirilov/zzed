@@ -2670,6 +2670,59 @@ impl ThreadView {
         .detach();
     }
 
+    /// Zzed: a button that puts back the files agents changed since this message.
+    fn render_restore_checkpoint(&self, entry_ix: usize, cx: &Context<Self>) -> Option<AnyElement> {
+        let thread = self.thread.read(cx);
+        if thread.status() != acp_thread::ThreadStatus::Idle {
+            return None;
+        }
+        let changed_files = thread.checkpoint_changed_files(entry_ix, cx);
+        if changed_files.is_empty() {
+            return None;
+        }
+        let file_count = changed_files.len();
+        let tooltip = if file_count == 1 {
+            "Put back the file the agent changed after this message. The conversation stays as it is.".to_string()
+        } else {
+            format!(
+                "Put back the {file_count} files the agent changed after this message. The conversation stays as it is."
+            )
+        };
+        Some(
+            h_flex()
+                .child(
+                    Button::new(("restore-checkpoint", entry_ix), "Restore Checkpoint")
+                        .label_size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .start_icon(
+                            Icon::new(IconName::Undo)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .tooltip(Tooltip::text(tooltip))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.restore_checkpoint(entry_ix, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn restore_checkpoint(&mut self, entry_ix: usize, cx: &mut Context<Self>) {
+        let restore = self
+            .thread
+            .update(cx, |thread, cx| thread.restore_checkpoint(entry_ix, cx));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = restore.await {
+                this.update(cx, |this, cx| {
+                    this.handle_thread_error(error.context("Couldn't restore the checkpoint"), cx)
+                })?;
+            }
+            this.update(cx, |_, cx| cx.notify())
+        })
+        .detach_and_log_err(cx);
+    }
+
     pub(crate) fn handle_thread_error(
         &mut self,
         error: impl Into<ThreadError>,
@@ -7697,6 +7750,9 @@ impl ThreadView {
                 } else {
                     self.agent_id.clone()
                 };
+                let restore_checkpoint = (!is_subagent)
+                    .then(|| self.render_restore_checkpoint(entry_ix, cx))
+                    .flatten();
 
                 v_flex()
                     .id(("user_message", entry_ix))
@@ -7711,6 +7767,7 @@ impl ThreadView {
                     .px_2()
                     .gap_1p5()
                     .w_full()
+                    .children(restore_checkpoint)
                     .child(
                         div()
                             .relative()
@@ -15391,6 +15448,7 @@ mod tests {
                     cx,
                 ),
                 indented: false,
+                checkpoint: None,
             });
             let non_message = AgentThreadEntry::Elicitation(ElicitationEntryId("request".into()));
 
