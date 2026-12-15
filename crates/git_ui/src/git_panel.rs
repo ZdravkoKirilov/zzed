@@ -7423,6 +7423,16 @@ impl GitPanel {
                 .child(
                     h_flex()
                         .gap_1()
+                        .child(
+                            IconButton::new("refresh-git-status", IconName::RotateCw)
+                                .icon_size(IconSize::Small)
+                                .tooltip(|_window, cx| {
+                                    Tooltip::for_action("Refresh Git Status", &git::Refresh, cx)
+                                })
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(git::Refresh.boxed_clone(), cx)
+                                }),
+                        )
                         .child(self.render_view_options_menu("view_options_menu"))
                         .when(!is_branch_mode, |this| {
                             this.child(self.render_git_changes_actions_button(cx))
