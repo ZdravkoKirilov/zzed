@@ -15252,6 +15252,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "settings",
  "settings_content",
  "sha2 0.10.9",
  "smol",
@@ -15259,6 +15260,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "util",
+ "walkdir",
  "which",
 ]
 

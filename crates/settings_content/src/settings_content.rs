@@ -1434,6 +1434,40 @@ pub struct RemoteSettingsContent {
     ///
     /// Default: null (auto-detect)
     pub dev_container_use_buildkit: Option<bool>,
+    /// When a development build of Zed rebuilds the remote server from source
+    /// before connecting. The `ZED_BUILD_REMOTE_SERVER` environment variable
+    /// takes precedence when set. Release builds download the server instead.
+    ///
+    /// Default: when_changed
+    pub remote_server_build: Option<RemoteServerBuild>,
+}
+
+#[with_fallible_options]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteServerBuild {
+    /// Run cargo before every connection.
+    Always,
+    /// Run cargo only when a source file, manifest or build flag of the
+    /// remote server changed since the last build.
+    #[default]
+    WhenChanged,
+    /// Reuse the server binary already on the host, and build only when the
+    /// host has none.
+    Never,
 }
 
 #[with_fallible_options]

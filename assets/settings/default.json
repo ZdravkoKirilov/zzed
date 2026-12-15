@@ -3022,6 +3022,14 @@
   "ssh_connections": [],
   // Whether to read ~/.ssh/config for ssh connection sources.
   "read_ssh_config": true,
+  // When a development build of Zed rebuilds the remote server from source
+  // before connecting. The ZED_BUILD_REMOTE_SERVER environment variable wins
+  // when set. Release builds download the server and ignore this setting.
+  //   "always": run cargo before every connection.
+  //   "when_changed": run cargo only when the remote server's sources,
+  //                   manifests or build flags changed since the last build.
+  //   "never": reuse the server already on the host; build only if it has none.
+  "remote_server_build": "when_changed",
   // Default timeout in seconds for all context server tool calls.
   // Individual servers can override this in their configuration.
   // Examples:
