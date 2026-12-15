@@ -1059,6 +1059,21 @@ impl SshRemoteConnection {
         )
         .await?
         {
+            // Zzed: a dev build re-uploads its ~500 MB uncompressed binary on every
+            // connect; skip that when the host already runs the identical file.
+            if binary_exists_on_server
+                && remote_server_path.extension().is_none()
+                && self
+                    .remote_binary_matches_local(&remote_server_path, &dst_path, cx)
+                    .await
+            {
+                log::info!(
+                    "remote server at {dst_path:?} matches the local build, skipping upload"
+                );
+                delegate.set_status(Some("Remote server is up to date"), cx);
+                return Ok(dst_path.into());
+            }
+
             let tmp_path = paths::remote_server_dir_relative().join(
                 RelPath::from_unix_str(&format!(
                     "download-{}-{}",
@@ -1246,6 +1261,51 @@ impl SshRemoteConnection {
         }
 
         Ok(())
+    }
+
+    #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
+    async fn remote_binary_matches_local(
+        &self,
+        local_path: &Path,
+        dst_path: &RelPath,
+        cx: &mut AsyncApp,
+    ) -> bool {
+        use sha2::{Digest as _, Sha256};
+
+        let local_path = local_path.to_path_buf();
+        let local_hash = cx
+            .background_spawn(async move {
+                let mut file = std::fs::File::open(&local_path)?;
+                let mut hasher = Sha256::new();
+                std::io::copy(&mut file, &mut hasher)?;
+                anyhow::Ok(format!("{:x}", hasher.finalize()))
+            })
+            .await;
+        let local_hash = match local_hash {
+            Ok(hash) => hash,
+            Err(error) => {
+                log::warn!("failed to hash local remote server binary: {error:#}");
+                return false;
+            }
+        };
+
+        let remote_output = match self
+            .socket
+            .run_command(
+                self.ssh_shell_kind,
+                "sha256sum",
+                &[dst_path.display(self.path_style()).as_ref()],
+                true,
+            )
+            .await
+        {
+            Ok(output) => output,
+            Err(error) => {
+                log::info!("could not hash remote server binary, uploading: {error:#}");
+                return false;
+            }
+        };
+        remote_output.split_whitespace().next() == Some(local_hash.as_str())
     }
 
     async fn upload_local_server_binary(

@@ -15253,6 +15253,7 @@ dependencies = [
  "serde",
  "serde_json",
  "settings_content",
+ "sha2 0.10.9",
  "smol",
  "telemetry",
  "tempfile",
