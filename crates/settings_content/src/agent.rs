@@ -307,6 +307,10 @@ pub struct AgentSettingsContent {
     pub commit_message_instructions: Option<String>,
     /// Model to use for generating thread summaries. Defaults to default_model when not specified.
     pub thread_summary_model: Option<LanguageModelSelection>,
+    /// Zzed: model that writes the handoff summary for "Continue in New Chat".
+    /// When not specified, the new chat gets the earlier thread's condensed
+    /// transcript instead of a summary.
+    pub handoff_summary_model: Option<LanguageModelSelection>,
     /// Model to use for context compaction (`/compact` and auto-compaction).
     /// Falls back to the thread's currently selected model when not specified.
     /// If the configured model is unavailable (provider not registered, model
@@ -456,6 +460,16 @@ impl AgentSettingsContent {
 
     pub fn set_inline_assistant_model(&mut self, provider: String, model: String) {
         self.inline_assistant_model = Some(LanguageModelSelection {
+            provider: provider.into(),
+            model,
+            enable_thinking: false,
+            effort: None,
+            speed: None,
+        });
+    }
+
+    pub fn set_handoff_summary_model(&mut self, provider: String, model: String) {
+        self.handoff_summary_model = Some(LanguageModelSelection {
             provider: provider.into(),
             model,
             enable_thinking: false,

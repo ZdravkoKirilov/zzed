@@ -119,6 +119,8 @@ pub(super) fn init(cx: &mut App) {
                 })
                 .register_action(zzed_thread_target::toggle_picker)
                 .register_action(zzed_continue_thread::continue_panel_thread)
+                .register_action(zzed_continue_thread::select_handoff_summary_model)
+                .register_action(zzed_continue_thread::use_transcript_for_handoffs)
                 .register_action(|workspace, action: &NewThreadInTab, window, cx| {
                     new_thread_in_tab(workspace, action.agent.clone(), false, window, cx);
                 })
