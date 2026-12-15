@@ -7,18 +7,27 @@
 
 use std::time::Duration;
 
+use std::rc::Rc;
+
 use acp_thread::{AcpThread, AcpThreadEvent};
 use anyhow::{Context as _, Result};
 use collections::HashMap;
 use gpui::{
-    App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global,
-    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, TaskExt as _,
-    WeakEntity, Window, actions, div,
+    Action, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    Global, IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task,
+    TaskExt as _, WeakEntity, Window, actions, div,
 };
-use project::Project;
-use ui::{ActiveTheme as _, Icon, IconName, InteractiveElement as _};
+use itertools::Itertools as _;
+use project::{AgentId, Project};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use ui::{
+    ActiveTheme as _, Color, ContextMenu, ContextMenuEntry, Icon, IconName, InteractiveElement as _,
+};
 use workspace::item::{Item, ItemEvent, SerializableItem};
-use workspace::{ItemId, SaveIntent, Workspace, WorkspaceId, delete_unloaded_items};
+use workspace::{
+    ItemId, SaveIntent, Workspace, WorkspaceId, ZzedNewItemMenuExtension, delete_unloaded_items,
+};
 
 use super::{AgentPanel, AgentPanelEvent, BaseView};
 use crate::conversation_view::RootThreadUpdated;
@@ -35,12 +44,24 @@ actions!(
     ]
 );
 
+/// Starts a new agent thread in a center tab.
+#[derive(Clone, Default, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = agent)]
+#[serde(deny_unknown_fields)]
+pub struct NewThreadInTab {
+    /// The agent id, e.g. "zed-agent" or an external agent's id. Defaults to
+    /// the agent selected in the agent panel.
+    #[serde(default)]
+    pub agent: Option<SharedString>,
+}
+
 const PANEL_WAIT_INTERVAL: Duration = Duration::from_millis(100);
 const PANEL_WAIT_ATTEMPTS: usize = 300;
 
 pub(super) fn init(cx: &mut App) {
     cx.set_global(ZzedThreadTabRegistry::default());
     workspace::register_serializable_item::<ZzedThreadTab>(cx);
+    cx.set_global(ZzedNewItemMenuExtension(Rc::new(extend_new_item_menu)));
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
             workspace
@@ -49,10 +70,110 @@ pub(super) fn init(cx: &mut App) {
                 })
                 .register_action(|workspace, _: &MoveThreadToPanel, window, cx| {
                     move_active_tab_to_panel(workspace, window, cx);
+                })
+                .register_action(|workspace, action: &NewThreadInTab, window, cx| {
+                    new_thread_in_tab(workspace, action, window, cx);
                 });
         },
     )
     .detach();
+}
+
+/// Adds one "new thread in a tab" entry per agent to the tab bar's "+" menu,
+/// listing agents the way the agent panel's new-thread menu does.
+fn extend_new_item_menu(
+    menu: ContextMenu,
+    workspace: &WeakEntity<Workspace>,
+    _window: &mut Window,
+    cx: &mut App,
+) -> ContextMenu {
+    let Some(workspace) = workspace.upgrade() else {
+        return menu;
+    };
+    let workspace = workspace.read(cx);
+    let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+        return menu;
+    };
+    if workspace.project().read(cx).is_via_collab() {
+        return menu;
+    }
+    let selected_agent = panel.read(cx).selected_agent(cx);
+    let agent_server_store = workspace.project().read(cx).agent_server_store().read(cx);
+    let registry_store = project::AgentRegistryStore::try_global(cx);
+    let registry_store = registry_store.as_ref().map(|store| store.read(cx));
+
+    let entry_for = |agent: Agent, label: SharedString| {
+        // The selected agent's entry carries the argument-less action, so the
+        // menu shows its keybinding.
+        let action = if agent == selected_agent {
+            NewThreadInTab::default()
+        } else {
+            NewThreadInTab {
+                agent: Some(agent.id().0),
+            }
+        };
+        ContextMenuEntry::new(label)
+            .action(action.boxed_clone())
+            .handler(move |window, cx| window.dispatch_action(action.boxed_clone(), cx))
+            .icon_color(Color::Muted)
+    };
+
+    let mut menu = menu
+        .separator()
+        .header("New Agent Thread in Tab")
+        .item(entry_for(Agent::NativeAgent, "Zed Agent".into()).icon(IconName::ZedAgent));
+
+    let external_agents = agent_server_store
+        .external_agents()
+        .map(|agent_id| {
+            let display_name = agent_server_store
+                .agent_display_name(agent_id)
+                .or_else(|| {
+                    registry_store
+                        .and_then(|store| store.agent(agent_id))
+                        .map(|agent| agent.name().clone())
+                })
+                .unwrap_or_else(|| agent_id.0.clone());
+            let icon_path = agent_server_store.agent_icon(agent_id).or_else(|| {
+                registry_store
+                    .and_then(|store| store.agent(agent_id))
+                    .and_then(|agent| agent.icon_path().cloned())
+            });
+            (agent_id.clone(), display_name, icon_path)
+        })
+        .sorted_unstable_by_key(|(_, display_name, _)| display_name.to_lowercase())
+        .collect::<Vec<_>>();
+
+    for (agent_id, display_name, icon_path) in external_agents {
+        let entry = entry_for(Agent::from(agent_id), display_name);
+        let entry = match icon_path {
+            Some(icon_path) => entry.custom_icon_svg(icon_path),
+            None => entry.icon(IconName::Sparkle),
+        };
+        menu = menu.item(entry);
+    }
+    menu
+}
+
+fn new_thread_in_tab(
+    workspace: &mut Workspace,
+    action: &NewThreadInTab,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+        return;
+    };
+    let agent = action
+        .agent
+        .clone()
+        .map(|agent_id| Agent::from(AgentId::new(agent_id)));
+    let Some(conversation_view) = panel.update(cx, |panel, cx| {
+        panel.zzed_new_conversation_view(agent, window, cx)
+    }) else {
+        return;
+    };
+    add_tab(workspace, conversation_view, window, cx);
 }
 
 /// Where each tabbed thread is shown, keyed by thread id. Kept as a global so
@@ -116,7 +237,7 @@ pub fn open_thread_in_tab(
             return;
         };
         let conversation_view = panel.update(cx, |panel, cx| {
-            panel.zzed_take_or_load_conversation_view(thread_id, window, cx)
+            panel.zzed_take_or_load_conversation_view(thread_id, None, window, cx)
         });
         add_tab(workspace, conversation_view, window, cx);
     });
@@ -379,9 +500,10 @@ impl SerializableItem for ZzedThreadTab {
     ) -> Task<Result<Entity<Self>>> {
         let db = persistence::ZzedThreadTabDb::global(cx);
         window.spawn(cx, async move |cx| {
-            let thread_id = db
+            let (thread_id, saved_agent_id) = db
                 .get_thread_tab(item_id, workspace_id)?
                 .context("no saved agent thread tab")?;
+            let saved_agent = saved_agent_id.map(|agent_id| Agent::from(AgentId::new(agent_id)));
 
             if let Some(reload_task) = cx.update(|_window, cx| {
                 ThreadMetadataStore::try_global(cx).map(|store| store.read(cx).reload_task())
@@ -404,7 +526,7 @@ impl SerializableItem for ZzedThreadTab {
 
             cx.update(|window, cx| {
                 let conversation_view = panel.update(cx, |panel, cx| {
-                    panel.zzed_take_or_load_conversation_view(thread_id, window, cx)
+                    panel.zzed_take_or_load_conversation_view(thread_id, saved_agent, window, cx)
                 });
                 cx.new(|cx| ZzedThreadTab::new(conversation_view, workspace, cx))
             })
@@ -420,9 +542,17 @@ impl SerializableItem for ZzedThreadTab {
     ) -> Option<Task<Result<()>>> {
         let workspace_id = workspace.database_id()?;
         let thread_id = self.thread_id;
+        let agent_id = self
+            .conversation_view
+            .read(cx)
+            .agent_key()
+            .id()
+            .0
+            .to_string();
         let db = persistence::ZzedThreadTabDb::global(cx);
         Some(cx.background_spawn(async move {
-            db.save_thread_tab(item_id, workspace_id, thread_id).await
+            db.save_thread_tab(item_id, workspace_id, thread_id, agent_id)
+                .await
         }))
     }
 
@@ -462,10 +592,13 @@ impl AgentPanel {
     }
 
     /// Returns the panel's in-memory view of `thread_id` (detaching it from
-    /// the panel), or loads it from history the way the sidebar does.
+    /// the panel), or loads it from history the way the sidebar does. An empty
+    /// draft has no history row, so it comes back as a fresh draft for
+    /// `fallback_agent`.
     fn zzed_take_or_load_conversation_view(
         &mut self,
         thread_id: ThreadId,
+        fallback_agent: Option<Agent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<ConversationView> {
@@ -483,6 +616,7 @@ impl AgentPanel {
         let agent = metadata
             .as_ref()
             .map(|metadata| Agent::from(metadata.agent_id.clone()))
+            .or(fallback_agent)
             .unwrap_or_else(|| self.selected_agent.clone());
         let work_dirs = metadata
             .as_ref()
@@ -518,6 +652,34 @@ impl AgentPanel {
         );
         self.set_selected_agent_and_persist(previously_selected_agent, cx);
         thread.conversation_view
+    }
+
+    /// A new, empty thread that no panel slot holds, for a tab to own.
+    fn zzed_new_conversation_view(
+        &mut self,
+        agent: Option<Agent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ConversationView>> {
+        if !self.has_open_project(cx) {
+            return None;
+        }
+        let previously_selected_agent = self.selected_agent.clone();
+        let agent = agent.unwrap_or_else(|| previously_selected_agent.clone());
+        let thread = self.create_agent_thread_with_server(
+            agent,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+        self.set_selected_agent_and_persist(previously_selected_agent, cx);
+        Some(thread.conversation_view)
     }
 
     fn zzed_show_conversation_view(
@@ -573,17 +735,20 @@ mod persistence {
     impl Domain for ZzedThreadTabDb {
         const NAME: &str = stringify!(ZzedThreadTabDb);
 
-        const MIGRATIONS: &[&str] = &[sql!(
-            CREATE TABLE zzed_thread_tabs (
-                workspace_id INTEGER,
-                item_id INTEGER,
-                thread_id BLOB NOT NULL,
+        const MIGRATIONS: &[&str] = &[
+            sql!(
+                CREATE TABLE zzed_thread_tabs (
+                    workspace_id INTEGER,
+                    item_id INTEGER,
+                    thread_id BLOB NOT NULL,
 
-                PRIMARY KEY(workspace_id, item_id),
-                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
-                ON DELETE CASCADE
-            ) STRICT;
-        )];
+                    PRIMARY KEY(workspace_id, item_id),
+                    FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                    ON DELETE CASCADE
+                ) STRICT;
+            ),
+            sql!(ALTER TABLE zzed_thread_tabs ADD COLUMN agent_id TEXT;),
+        ];
     }
 
     db::static_connection!(ZzedThreadTabDb, [WorkspaceDb]);
@@ -593,16 +758,17 @@ mod persistence {
             pub async fn save_thread_tab(
                 item_id: ItemId,
                 workspace_id: WorkspaceId,
-                thread_id: ThreadId
+                thread_id: ThreadId,
+                agent_id: String
             ) -> Result<()> {
-                INSERT OR REPLACE INTO zzed_thread_tabs(item_id, workspace_id, thread_id)
-                VALUES (?, ?, ?)
+                INSERT OR REPLACE INTO zzed_thread_tabs(item_id, workspace_id, thread_id, agent_id)
+                VALUES (?, ?, ?, ?)
             }
         }
 
         query! {
-            pub fn get_thread_tab(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<ThreadId>> {
-                SELECT thread_id
+            pub fn get_thread_tab(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<(ThreadId, Option<String>)>> {
+                SELECT thread_id, agent_id
                 FROM zzed_thread_tabs
                 WHERE item_id = ? AND workspace_id = ?
             }

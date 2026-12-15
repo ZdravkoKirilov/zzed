@@ -264,6 +264,14 @@
     },
   },
   {
+    // Zzed: start a new agent thread in a center tab.
+    "context": "Workspace",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-alt-cmd-n": "agent::NewThreadInTab",
+    },
+  },
+  {
     // Zzed: move the active agent thread into a center tab.
     "context": "AgentPanel",
     "use_key_equivalents": true,

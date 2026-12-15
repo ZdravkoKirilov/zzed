@@ -5824,13 +5824,18 @@ impl AgentPanel {
                                     });
                                 }
 
-                                menu = menu.action(
-                                    "Open Thread in Tab",
-                                    Box::new(zzed_thread_tab::OpenThreadInTab),
-                                );
-
                                 menu = menu.separator();
                             }
+                        }
+
+                        // Zzed: also offered for an empty draft.
+                        if conversation_view.is_some() {
+                            menu = menu
+                                .action(
+                                    "Open Thread in Tab",
+                                    Box::new(zzed_thread_tab::OpenThreadInTab),
+                                )
+                                .separator();
                         }
 
                         if !showing_terminal {

@@ -4315,6 +4315,14 @@ impl Pane {
     }
 }
 
+/// Zzed: extra entries for the tab bar's "+" menu, registered by crates that
+/// `workspace` can't depend on (agent_ui).
+pub struct ZzedNewItemMenuExtension(
+    pub Rc<dyn Fn(ContextMenu, &WeakEntity<Workspace>, &mut Window, &mut App) -> ContextMenu>,
+);
+
+impl gpui::Global for ZzedNewItemMenuExtension {}
+
 fn default_render_tab_bar_buttons(
     pane: &mut Pane,
     window: &mut Window,
@@ -4328,6 +4336,7 @@ fn default_render_tab_bar_buttons(
         Some(_) => (false, pane.items_len() > 1),
         None => (false, false),
     };
+    let workspace = pane.workspace.clone();
     // Ideally we would return a vec of elements here to pass directly to the [TabBar]'s
     // `end_slot`, but due to needing a view here that isn't possible.
     let right_children = h_flex()
@@ -4342,8 +4351,10 @@ fn default_render_tab_bar_buttons(
                 .anchor(Anchor::TopRight)
                 .with_handle(pane.new_item_context_menu_handle.clone())
                 .menu(move |window, cx| {
-                    Some(ContextMenu::build(window, cx, |menu, _, _| {
-                        menu.action("New File", NewFile.boxed_clone())
+                    let workspace = workspace.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, window, cx| {
+                        let menu = menu
+                            .action("New File", NewFile.boxed_clone())
                             .action("Open File", ToggleFileFinder::default().boxed_clone())
                             .separator()
                             .action("Search Project", DeploySearch::default().boxed_clone())
@@ -4353,7 +4364,12 @@ fn default_render_tab_bar_buttons(
                             .action(
                                 "New Center Terminal",
                                 NewCenterTerminal::default().boxed_clone(),
-                            )
+                            );
+                        // Zzed: lets agent_ui add its "new thread in tab" entries.
+                        match cx.try_global::<ZzedNewItemMenuExtension>() {
+                            Some(extension) => (extension.0.clone())(menu, &workspace, window, cx),
+                            None => menu,
+                        }
                     }))
                 }),
         )
