@@ -10,6 +10,7 @@ mod mention;
 pub mod notices;
 pub mod prompt_capabilities;
 pub mod subagents;
+mod zzed_external_edits;
 mod submission;
 mod terminal;
 pub use ::terminal::HeadlessTerminal;
@@ -3880,6 +3881,9 @@ pub struct AcpThread {
     available_commands: Vec<acp_v2::AvailableCommand>,
     _observe_prompt_capabilities: Task<anyhow::Result<()>>,
     _idle_sleep_subscriptions: Vec<Subscription>,
+    /// Zzed: files that agents writing straight to disk are editing right now.
+    zzed_external_edits: zzed_external_edits::ExternalEdits,
+    _zzed_external_edits_subscription: Subscription,
     terminals: HashMap<acp_v2::TerminalId, Entity<Terminal>>,
     pending_terminal_output: HashMap<acp_v2::TerminalId, Vec<Vec<u8>>>,
     pending_terminal_exit: HashMap<acp_v2::TerminalId, acp_v1::TerminalExitStatus>,
@@ -4185,6 +4189,13 @@ impl AcpThread {
                 | AcpThreadEvent::WorkingDirectoriesUpdated => {}
             });
 
+        // Zzed: credit disk edits from agents like Droid, Claude Code, Codex and Amp to the
+        // agent, so they get Review, Keep and Reject. See zzed_external_edits.rs.
+        let zzed_external_edits_subscription =
+            cx.subscribe_self(|this, event: &AcpThreadEvent, cx| {
+                this.zzed_handle_external_edit_event(event, cx)
+            });
+
         let receipt_submissions = connection.receipt_submissions(&session_id, cx);
         Self {
             parent_session_id,
@@ -4232,6 +4243,8 @@ impl AcpThread {
                 idle_sleep_settings_subscription,
                 idle_sleep_event_subscription,
             ],
+            zzed_external_edits: Default::default(),
+            _zzed_external_edits_subscription: zzed_external_edits_subscription,
             terminals: HashMap::default(),
             pending_terminal_output: HashMap::default(),
             pending_terminal_exit: HashMap::default(),
