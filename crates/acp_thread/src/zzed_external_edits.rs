@@ -179,9 +179,15 @@ impl AcpThread {
                         this.action_log
                             .update(cx, |log, cx| log.begin_external_agent_edit(buffer, cx));
                     }
-                    // The tool call finished while the file was loading, so the agent's
-                    // write is probably already in the buffer we just loaded.
-                    (Ok(buffer), None) => this.zzed_rebuild_base_from_diff(&id, &path, buffer, cx),
+                    // The tool call finished while the file was loading. Over SSH the buffer
+                    // may have been opened before the agent's write (for a new file, opened
+                    // empty), so credit and reload it like a call that finished normally.
+                    (Ok(buffer), None) => {
+                        this.action_log.update(cx, |log, cx| {
+                            log.begin_external_agent_edit(buffer.clone(), cx)
+                        });
+                        this.zzed_finish_file_edit(id.clone(), path, buffer, cx);
+                    }
                     (Err(error), Some(_)) => {
                         log::warn!("zzed: can't open {path:?} to track agent edits: {error:#}");
                         if let Some(files) = this.zzed_external_edits.calls.get_mut(&id) {
@@ -206,32 +212,42 @@ impl AcpThread {
             let FileState::Tracking(buffer) = state else {
                 continue;
             };
-            // Pick up the agent's final write now, rather than waiting for the file
-            // watcher. Skip it if the user has unsaved changes, so we never drop them.
-            // `Buffer::reload` only reads local files; the project also reloads a remote
-            // (SSH, WSL) buffer from the remote server's disk.
-            let reload = (!buffer.read(cx).is_dirty()).then(|| {
-                self.project.update(cx, |project, cx| {
-                    project.reload_buffers(HashSet::from_iter([buffer.clone()]), true, cx)
-                })
-            });
-            let id = id.clone();
-            cx.spawn(async move |this, cx| {
-                if let Some(reload) = reload
-                    && let Err(error) = reload.await
-                {
-                    log::warn!("zzed: couldn't reload {path:?} after an agent edit: {error:#}");
-                }
-                this.update(cx, |this, cx| {
-                    this.action_log.update(cx, |log, cx| {
-                        log.end_external_agent_edit(buffer.clone(), cx)
-                    });
-                    this.zzed_rebuild_base_from_diff(&id, &path, buffer, cx);
-                })
-                .ok();
-            })
-            .detach();
+            self.zzed_finish_file_edit(id.clone(), path, buffer, cx);
         }
+    }
+
+    /// Ends the agent's edit of one file whose buffer the action log is crediting to it.
+    fn zzed_finish_file_edit(
+        &mut self,
+        id: acp_v2::ToolCallId,
+        path: PathBuf,
+        buffer: Entity<Buffer>,
+        cx: &mut Context<Self>,
+    ) {
+        // Pick up the agent's final write now, rather than waiting for the file
+        // watcher. Skip it if the user has unsaved changes, so we never drop them.
+        // `Buffer::reload` only reads local files; the project also reloads a remote
+        // (SSH, WSL) buffer from the remote server's disk.
+        let reload = (!buffer.read(cx).is_dirty()).then(|| {
+            self.project.update(cx, |project, cx| {
+                project.reload_buffers(HashSet::from_iter([buffer.clone()]), true, cx)
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some(reload) = reload
+                && let Err(error) = reload.await
+            {
+                log::warn!("zzed: couldn't reload {path:?} after an agent edit: {error:#}");
+            }
+            this.update(cx, |this, cx| {
+                this.action_log.update(cx, |log, cx| {
+                    log.end_external_agent_edit(buffer.clone(), cx)
+                });
+                this.zzed_rebuild_base_from_diff(&id, &path, buffer, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// If the agent's change to `path` reached the buffer before we started tracking it,
@@ -437,10 +453,17 @@ impl AcpThread {
 }
 
 /// Whether `text` still holds the text from before the edit: its old snippet is there
-/// and its new one isn't.
+/// and its new one isn't, or for a new file, it's still empty.
 fn write_not_landed(text: &str, old: &str, new: &str) -> bool {
     let (old, new) = (old.trim_end(), new.trim_end());
-    !old.is_empty() && old != new && text.contains(old) && !text.contains(new)
+    if old == new {
+        return false;
+    }
+    // A file the agent creates: its buffer is still empty.
+    if old.is_empty() {
+        return text.trim().is_empty();
+    }
+    text.contains(old) && !text.contains(new)
 }
 
 /// The files a tool call edits, or nothing if it doesn't look like an edit.
@@ -972,6 +995,8 @@ mod tests {
         assert!(!write_not_landed(after, old, new));
         assert!(!write_not_landed("unrelated\n", old, new));
         assert!(!write_not_landed(before, "", new));
+        assert!(write_not_landed("", "", new));
+        assert!(!write_not_landed(new, "", new));
     }
 
     #[test]
