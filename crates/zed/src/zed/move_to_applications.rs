@@ -208,8 +208,13 @@ impl Render for InstallingZedModal {
 }
 
 fn should_offer_to_move(app_path: &Path) -> bool {
-    app_path.starts_with(Path::new("/Volumes"))
-        || app_path.to_string_lossy().contains("/AppTranslocation/")
+    // A bare binary (e.g. a dev build in `target/debug` on an external volume) reports
+    // its containing folder as the bundle path; only offer to move real `.app` bundles.
+    app_path
+        .extension()
+        .is_some_and(|extension| extension == "app")
+        && (app_path.starts_with(Path::new("/Volumes"))
+            || app_path.to_string_lossy().contains("/AppTranslocation/"))
 }
 
 async fn move_to_applications(app_path: &Path, cx: &mut AsyncWindowContext) -> Result<()> {
