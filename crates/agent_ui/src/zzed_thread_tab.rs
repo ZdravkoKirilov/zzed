@@ -81,11 +81,16 @@ pub struct NewEphemeralThreadInTab {
 /// A little longer than the toast, so Undo can't race the deletion.
 const DISCARD_DELAY: Duration = Duration::from_secs(6);
 
+#[path = "zzed_thread_target.rs"]
+mod zzed_thread_target;
+pub(crate) use zzed_thread_target::route_selection_to_last_focused_tab;
+
 const PANEL_WAIT_INTERVAL: Duration = Duration::from_millis(100);
 const PANEL_WAIT_ATTEMPTS: usize = 300;
 
 pub(super) fn init(cx: &mut App) {
     cx.set_global(ZzedThreadTabRegistry::default());
+    cx.set_global(LastFocusedThread::default());
     let ephemeral_ids = persistence::ZzedThreadTabDb::global(cx)
         .ephemeral_thread_ids()
         .log_err()
@@ -105,6 +110,7 @@ pub(super) fn init(cx: &mut App) {
                 .register_action(|workspace, _: &MoveThreadToPanel, window, cx| {
                     move_active_tab_to_panel(workspace, window, cx);
                 })
+                .register_action(zzed_thread_target::toggle_picker)
                 .register_action(|workspace, action: &NewThreadInTab, window, cx| {
                     new_thread_in_tab(workspace, action.agent.clone(), false, window, cx);
                 })
@@ -466,6 +472,7 @@ fn add_tab(
 ) {
     let workspace_handle = workspace.weak_handle();
     let tab = cx.new(|cx| ZzedThreadTab::new(conversation_view, workspace_handle, cx));
+    tab.update(cx, |tab, cx| tab.watch_focus(window, cx));
     if !workspace.add_item_to_center(Box::new(tab.clone()), window, cx) {
         workspace.add_item_to_active_pane(Box::new(tab), None, true, window, cx);
     }
@@ -712,6 +719,66 @@ impl ZzedThreadTab {
     }
 }
 
+impl ZzedThreadTab {
+    /// Records this tab as the last-focused thread, the default target of
+    /// "Add Selection to Thread".
+    fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus_handle = self.conversation_view.focus_handle(cx);
+        self._subscriptions
+            .push(cx.on_focus_in(&focus_handle, window, |_this, _window, cx| {
+                let tab = cx.weak_entity();
+                cx.set_global(LastFocusedThread(Some(FocusedThread::Tab(tab))));
+            }));
+    }
+}
+
+/// The agent thread the user worked in last: a thread tab or the agent
+/// panel's thread.
+#[derive(Default)]
+struct LastFocusedThread(Option<FocusedThread>);
+
+enum FocusedThread {
+    Panel,
+    Tab(WeakEntity<ZzedThreadTab>),
+}
+
+impl Global for LastFocusedThread {}
+
+pub(crate) fn note_panel_thread_focused(cx: &mut App) {
+    cx.set_global(LastFocusedThread(Some(FocusedThread::Panel)));
+}
+
+/// The agent's icon, from the same sources as the agent panel's new-thread
+/// menu: the installed agent server first, then the ACP registry.
+fn agent_icon(
+    conversation_view: &Entity<ConversationView>,
+    workspace: &WeakEntity<Workspace>,
+    cx: &App,
+) -> Icon {
+    let agent_id = match conversation_view.read(cx).agent_key() {
+        Agent::Custom { id } => id.clone(),
+        _ => return Icon::new(IconName::ZedAgent),
+    };
+    let icon_path = workspace.upgrade().and_then(|workspace| {
+        let project = workspace.read(cx).project().read(cx);
+        project
+            .agent_server_store()
+            .read(cx)
+            .agent_icon(&agent_id)
+            .or_else(|| {
+                project::AgentRegistryStore::try_global(cx)?
+                    .read(cx)
+                    .agent(&agent_id)?
+                    .icon_path()
+                    .cloned()
+            })
+    });
+    match icon_path {
+        Some(icon_path) => Icon::from_external_svg(icon_path),
+        None => Icon::new(IconName::Sparkle),
+    }
+}
+
 impl EventEmitter<ItemEvent> for ZzedThreadTab {}
 
 impl Focusable for ZzedThreadTab {
@@ -853,30 +920,7 @@ impl Item for ZzedThreadTab {
     }
 
     fn tab_icon(&self, _window: &Window, cx: &App) -> Option<Icon> {
-        let agent_id = match self.conversation_view.read(cx).agent_key() {
-            Agent::Custom { id } => id.clone(),
-            _ => return Some(Icon::new(IconName::ZedAgent)),
-        };
-        // Same sources as the agent panel's new-thread menu: the installed
-        // agent server first, then the ACP registry.
-        let icon_path = self.workspace.upgrade().and_then(|workspace| {
-            let project = workspace.read(cx).project().read(cx);
-            project
-                .agent_server_store()
-                .read(cx)
-                .agent_icon(&agent_id)
-                .or_else(|| {
-                    project::AgentRegistryStore::try_global(cx)?
-                        .read(cx)
-                        .agent(&agent_id)?
-                        .icon_path()
-                        .cloned()
-                })
-        });
-        Some(match icon_path {
-            Some(icon_path) => Icon::from_external_svg(icon_path),
-            None => Icon::new(IconName::Sparkle),
-        })
+        Some(agent_icon(&self.conversation_view, &self.workspace, cx))
     }
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
@@ -981,7 +1025,9 @@ impl SerializableItem for ZzedThreadTab {
                 let conversation_view = panel.update(cx, |panel, cx| {
                     panel.zzed_take_or_load_conversation_view(thread_id, saved_agent, window, cx)
                 });
-                cx.new(|cx| ZzedThreadTab::new(conversation_view, workspace, cx))
+                let tab = cx.new(|cx| ZzedThreadTab::new(conversation_view, workspace, cx));
+                tab.update(cx, |tab, cx| tab.watch_focus(window, cx));
+                tab
             })
         })
     }

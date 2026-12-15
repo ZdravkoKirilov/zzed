@@ -293,6 +293,11 @@ pub fn deploy_context_menu(
                 )
                 .when(!disable_ai && has_selections, |this| {
                     this.action("Add to Agent Thread", Box::new(AddSelectionToThread))
+                        // Zzed: choose which open thread gets the selection.
+                        .action(
+                            "Add to Agent Thread…",
+                            Box::new(zed_actions::agent::AddSelectionToThreadPicker),
+                        )
                 })
                 .separator()
                 .action("Cut", Box::new(Cut))

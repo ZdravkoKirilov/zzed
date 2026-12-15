@@ -766,6 +766,18 @@ pub fn init(cx: &mut App) {
                             return;
                         };
 
+                        // Zzed: send it to the last-focused thread tab instead, if any.
+                        let Some(selection) = zzed_thread_tab::route_selection_to_last_focused_tab(
+                            workspace,
+                            &agent_panel,
+                            source.clone(),
+                            selection,
+                            window,
+                            cx,
+                        ) else {
+                            return;
+                        };
+
                         if !agent_panel.focus_handle(cx).contains_focused(window, cx) {
                             workspace.toggle_panel_focus::<AgentPanel>(window, cx);
                         }
@@ -4442,6 +4454,7 @@ impl AgentPanel {
                 let focus_handle = conversation_view.focus_handle(cx);
                 self._active_thread_focus_subscription =
                     Some(cx.on_focus_in(&focus_handle, window, |_this, _window, cx| {
+                        zzed_thread_tab::note_panel_thread_focused(cx);
                         cx.emit(AgentPanelEvent::ActiveViewFocused);
                         cx.notify();
                     }));
