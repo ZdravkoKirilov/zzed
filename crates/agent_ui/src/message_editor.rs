@@ -105,13 +105,13 @@ impl SessionCapabilities {
         !self.available_commands.is_empty() || !self.available_skills.is_empty()
     }
 
-    fn supported_modes(&self, has_thread_store: bool) -> Vec<PromptContextType> {
+    fn supported_modes(&self) -> Vec<PromptContextType> {
         let mut supported = vec![PromptContextType::File, PromptContextType::Symbol];
         if self.supports_embedded_context() {
-            if has_thread_store {
-                supported.push(PromptContextType::Thread);
-            }
+            // Zzed: any agent can mention any agent's thread, which resolves to a
+            // condensed transcript without needing the native thread store.
             supported.extend(&[
+                PromptContextType::Thread,
                 PromptContextType::Diagnostics,
                 PromptContextType::Fetch,
                 PromptContextType::Skill,
@@ -169,7 +169,6 @@ pub type SharedLocalCommands = Arc<RwLock<Vec<PromptLocalCommand>>>;
 
 struct MessageEditorCompletionDelegate {
     session_capabilities: SharedSessionCapabilities,
-    has_thread_store: bool,
     message_editor: WeakEntity<MessageEditor>,
     local_commands: SharedLocalCommands,
 }
@@ -180,9 +179,7 @@ impl PromptCompletionProviderDelegate for MessageEditorCompletionDelegate {
     }
 
     fn supported_modes(&self, _cx: &App) -> Vec<PromptContextType> {
-        self.session_capabilities
-            .read()
-            .supported_modes(self.has_thread_store)
+        self.session_capabilities.read().supported_modes()
     }
 
     fn available_commands(&self, _cx: &App) -> Vec<AvailableCommand> {
@@ -557,7 +554,6 @@ impl MessageEditor {
         let completion_provider = Rc::new(PromptCompletionProvider::new(
             MessageEditorCompletionDelegate {
                 session_capabilities: session_capabilities.clone(),
-                has_thread_store: thread_store.is_some(),
                 message_editor: cx.weak_entity(),
                 local_commands: local_commands.clone(),
             },
@@ -4123,7 +4119,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_thread_mode_hidden_when_disabled(cx: &mut TestAppContext) {
+    async fn test_thread_mode_visible_without_thread_store(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
@@ -4169,12 +4165,12 @@ mod tests {
                 .read(&app)
                 .session_capabilities
                 .read()
-                .supported_modes(false)
+                .supported_modes()
         };
 
         assert!(
-            !supported_modes.contains(&PromptContextType::Thread),
-            "Expected thread mode to be hidden when thread mentions are disabled"
+            supported_modes.contains(&PromptContextType::Thread),
+            "Expected thread mode to be visible for agents without a native thread store"
         );
     }
 
@@ -4225,7 +4221,7 @@ mod tests {
                 .read(&app)
                 .session_capabilities
                 .read()
-                .supported_modes(true)
+                .supported_modes()
         };
 
         assert!(

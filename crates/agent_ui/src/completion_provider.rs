@@ -325,6 +325,8 @@ impl Match {
 pub struct SessionMatch {
     session_id: acp::SessionId,
     title: SharedString,
+    /// Zzed: the agent that owns a non-native thread, shown after its title.
+    agent_name: Option<SharedString>,
 }
 
 pub struct EntryMatch {
@@ -543,6 +545,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
     fn completion_for_thread(
         session_id: acp::SessionId,
         title: Option<SharedString>,
+        agent_name: Option<SharedString>,
         source_range: Range<Anchor>,
         recent: bool,
         source: Arc<T>,
@@ -569,7 +572,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
         Completion {
             replace_range: source_range.clone(),
             new_text,
-            label: CodeLabel::plain(title.to_string(), None),
+            label: build_thread_label(&title, agent_name.as_ref(), cx),
             documentation: None,
             insert_text_mode: None,
             source: project::CompletionSource::Custom,
@@ -1123,7 +1126,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             }
 
             Some(PromptContextType::Thread) => {
-                let sessions = collect_session_matches(cx);
+                let sessions = collect_session_matches(workspace.read(cx).project(), cx);
                 if !sessions.is_empty() {
                     let search_task =
                         filter_sessions_by_query(query, cancellation_flag, sessions, cx);
@@ -1337,7 +1340,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             return Task::ready(recent);
         }
 
-        let sessions = collect_session_matches(cx);
+        let sessions = collect_session_matches(workspace.project(), cx);
         const RECENT_COUNT: usize = 2;
         recent.extend(
             sessions
@@ -1806,6 +1809,7 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
                                     Match::Thread(thread) => Some(Self::completion_for_thread(
                                         thread.session_id,
                                         Some(thread.title),
+                                        thread.agent_name,
                                         source_range.clone(),
                                         false,
                                         source.clone(),
@@ -1818,6 +1822,7 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
                                         Some(Self::completion_for_thread(
                                             thread.session_id,
                                             Some(thread.title),
+                                            thread.agent_name,
                                             source_range.clone(),
                                             true,
                                             source.clone(),
@@ -2428,26 +2433,56 @@ pub(crate) fn search_symbols(
     })
 }
 
-fn collect_session_matches(cx: &App) -> Vec<SessionMatch> {
+// Zzed: every agent's threads, not just the native agent's. Mentioning one
+// sends its condensed transcript (see `zzed_thread_reference`).
+fn collect_session_matches(project: &Entity<Project>, cx: &App) -> Vec<SessionMatch> {
     let Some(store) = ThreadMetadataStore::try_global(cx) else {
         return Vec::new();
     };
+    let agent_server_store = project.read(cx).agent_server_store().read(cx);
     let mut entries: Vec<&ThreadMetadata> = store
         .read(cx)
         .entries()
-        .filter(|t| !t.archived && t.agent_id == *agent::ZED_AGENT_ID)
+        .filter(|metadata| !metadata.archived && metadata.session_id.is_some())
         .collect();
-    entries.sort_by_key(|t| Reverse(t.updated_at));
+    entries.sort_by_key(|metadata| Reverse(metadata.updated_at));
     entries
         .into_iter()
         .map(|metadata| {
+            let agent_name = (metadata.agent_id != *agent::ZED_AGENT_ID).then(|| {
+                agent_server_store
+                    .agent_display_name(&metadata.agent_id)
+                    .unwrap_or_else(|| metadata.agent_id.0.clone())
+            });
             let info = acp_thread::AgentSessionInfo::from(metadata);
             SessionMatch {
                 session_id: info.session_id,
                 title: session_title(info.title),
+                agent_name,
             }
         })
         .collect()
+}
+
+fn build_thread_label(
+    title: &SharedString,
+    agent_name: Option<&SharedString>,
+    cx: &App,
+) -> CodeLabel {
+    let Some(agent_name) = agent_name else {
+        return CodeLabel::plain(title.to_string(), None);
+    };
+    let muted_highlight_id = cx
+        .theme()
+        .syntax()
+        .highlight_id("variable")
+        .map(HighlightId::new);
+    let mut builder = CodeLabelBuilder::default();
+    builder.push_str(title, None);
+    builder.push_str(" ", None);
+    builder.push_str(agent_name, muted_highlight_id);
+    builder.respan_filter_range(Some(title));
+    builder.build()
 }
 
 fn filter_sessions_by_query(
@@ -3266,10 +3301,12 @@ mod tests {
         let alpha = SessionMatch {
             session_id: acp::SessionId::new("session-alpha"),
             title: "Alpha Session".into(),
+            agent_name: None,
         };
         let beta = SessionMatch {
             session_id: acp::SessionId::new("session-beta"),
             title: "Beta Session".into(),
+            agent_name: Some("Claude Code".into()),
         };
 
         let sessions = vec![alpha.clone(), beta];
