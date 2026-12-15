@@ -7741,7 +7741,6 @@ impl Sidebar {
                                     && !self.filter_editor.focus_handle(cx).is_focused(window),
                                 |this| this.child(KeyBinding::for_action(&FocusSidebarFilter, cx)),
                             )
-                            .child(zzed_worktree_filter::render_toggle(cx))
                             .when(has_query, |this| {
                                 this.child(
                                     IconButton::new("clear_filter", IconName::Close)
@@ -7861,6 +7860,7 @@ impl Sidebar {
                         this.toggle_archive(&ToggleThreadHistory, window, cx);
                     })),
             )
+            .child(zzed_worktree_filter::render_toggle(cx))
             .child(div().flex_1())
             .child(self.render_recent_projects_button(cx))
     }
