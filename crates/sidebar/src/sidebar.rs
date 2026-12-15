@@ -1,4 +1,6 @@
 mod thread_switcher;
+// Zzed: list only the current worktree's threads by default.
+mod zzed_worktree_filter;
 
 use acp_thread::ThreadStatus;
 use action_log::DiffStats;
@@ -993,6 +995,7 @@ impl Sidebar {
             .detach();
 
         AgentThreadWorktreeLabelFlag::watch(cx);
+        zzed_worktree_filter::init(cx);
 
         let mut previous_default_width =
             AgentSettings::get_global(cx).threads_sidebar.default_width;
@@ -1753,6 +1756,23 @@ impl Sidebar {
                     );
                 }
             }
+            // Zzed: only the current checkout's terminals, unless "show all" is on.
+            let zzed_current_checkout = zzed_worktree_filter::current_checkout_paths(
+                group_key,
+                group_workspaces,
+                active_workspace.as_ref(),
+                cx,
+            );
+            terminals.retain(|terminal| {
+                zzed_worktree_filter::keeps(
+                    zzed_current_checkout.as_ref(),
+                    terminal.metadata.folder_paths(),
+                    zzed_worktree_filter::is_active_terminal(
+                        self.active_entry.as_ref(),
+                        terminal.metadata.terminal_id,
+                    ),
+                )
+            });
             current_terminal_ids.extend(
                 terminals
                     .iter()
@@ -1896,6 +1916,18 @@ impl Sidebar {
                         ));
                     }
                 }
+
+                // Zzed: only the current checkout's threads, unless "show all" is on.
+                threads.retain(|thread| {
+                    zzed_worktree_filter::keeps(
+                        zzed_current_checkout.as_ref(),
+                        thread.metadata.folder_paths(),
+                        zzed_worktree_filter::is_active_thread(
+                            self.active_entry.as_ref(),
+                            &thread.metadata.thread_id,
+                        ),
+                    )
+                });
 
                 for thread in &mut threads {
                     if thread.draft.is_none() {
@@ -7697,6 +7729,7 @@ impl Sidebar {
                                     && !self.filter_editor.focus_handle(cx).is_focused(window),
                                 |this| this.child(KeyBinding::for_action(&FocusSidebarFilter, cx)),
                             )
+                            .child(zzed_worktree_filter::render_toggle(cx))
                             .when(has_query, |this| {
                                 this.child(
                                     IconButton::new("clear_filter", IconName::Close)

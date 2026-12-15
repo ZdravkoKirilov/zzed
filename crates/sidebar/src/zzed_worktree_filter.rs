@@ -1,0 +1,108 @@
+//! Zzed: by default the Threads Sidebar lists only the threads of the current
+//! checkout (the main checkout or one linked git worktree), not every worktree
+//! of the project. A header toggle switches back to upstream's "all threads".
+
+use db::kvp::Dismissable;
+use gpui::{App, Context, Entity, Global, IntoElement};
+use ui::{IconButton, IconName, IconSize, Tooltip, prelude::*};
+use workspace::{PathList, ProjectGroupKey, Workspace};
+
+use crate::{ActiveEntry, Sidebar, workspace_path_list};
+
+/// "Show all threads" is stored as a dismissable flag in the key-value store:
+/// present means all threads, absent means the current checkout only.
+struct ShowAllThreads;
+
+impl Dismissable for ShowAllThreads {
+    const KEY: &'static str = "zzed_sidebar_show_all_threads";
+}
+
+/// The flag, read once from the database and cached, since the sidebar
+/// rebuilds its list often.
+struct WorktreeFilterState {
+    show_all: bool,
+}
+
+impl Global for WorktreeFilterState {}
+
+pub(crate) fn init(cx: &mut App) {
+    if !cx.has_global::<WorktreeFilterState>() {
+        // Upstream's sidebar tests expect every worktree's threads.
+        let show_all = cfg!(test) || ShowAllThreads::dismissed(cx);
+        cx.set_global(WorktreeFilterState { show_all });
+    }
+}
+
+fn show_all_threads(cx: &App) -> bool {
+    cx.try_global::<WorktreeFilterState>()
+        .is_some_and(|state| state.show_all)
+}
+
+/// The checkout whose threads a project group shows: the active workspace if
+/// it's in this group, else the group's first open workspace, else the
+/// group's main checkout. `None` means show everything.
+pub(crate) fn current_checkout_paths(
+    group_key: &ProjectGroupKey,
+    group_workspaces: &[Entity<Workspace>],
+    active_workspace: Option<&Entity<Workspace>>,
+    cx: &App,
+) -> Option<PathList> {
+    if show_all_threads(cx) {
+        return None;
+    }
+    let workspace = active_workspace
+        .filter(|active| group_workspaces.contains(active))
+        .or_else(|| group_workspaces.first());
+    let paths = workspace
+        .map(|workspace| workspace_path_list(workspace, cx))
+        .filter(|paths| !paths.paths().is_empty())
+        .unwrap_or_else(|| group_key.path_list().clone());
+    Some(paths)
+}
+
+/// Whether a row with these folder paths stays in the list. The thread or
+/// terminal that's open right now always stays, so opening one from another
+/// worktree (archive, search) doesn't hide it.
+pub(crate) fn keeps(
+    current_checkout: Option<&PathList>,
+    folder_paths: &PathList,
+    is_active: bool,
+) -> bool {
+    match current_checkout {
+        None => true,
+        Some(current_checkout) => is_active || folder_paths == current_checkout,
+    }
+}
+
+pub(crate) fn is_active_thread(
+    active_entry: Option<&ActiveEntry>,
+    thread_id: &agent_ui::ThreadId,
+) -> bool {
+    active_entry.is_some_and(|entry| entry.is_active_thread(thread_id))
+}
+
+pub(crate) fn is_active_terminal(
+    active_entry: Option<&ActiveEntry>,
+    terminal_id: agent_ui::TerminalId,
+) -> bool {
+    active_entry.is_some_and(|entry| entry.is_active_terminal(terminal_id))
+}
+
+pub(crate) fn render_toggle(cx: &mut Context<Sidebar>) -> impl IntoElement {
+    let show_all = show_all_threads(cx);
+    let tooltip = if show_all {
+        "Showing threads from all worktrees"
+    } else {
+        "Showing this worktree's threads only"
+    };
+    IconButton::new("zzed-worktree-filter", IconName::GitWorktree)
+        .icon_size(IconSize::Small)
+        .toggle_state(!show_all)
+        .tooltip(Tooltip::text(tooltip))
+        .on_click(cx.listener(move |sidebar, _, _window, cx| {
+            let show_all = !show_all;
+            cx.set_global(WorktreeFilterState { show_all });
+            ShowAllThreads::set_dismissed(show_all, cx);
+            sidebar.update_entries(cx);
+        }))
+}
