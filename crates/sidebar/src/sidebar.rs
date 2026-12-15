@@ -1934,13 +1934,13 @@ impl Sidebar {
                 threads.retain(|thread| {
                     !agent_ui::zzed_thread_tab::is_ephemeral(thread.metadata.thread_id, cx)
                         && zzed_worktree_filter::keeps(
-                        zzed_current_checkout.as_ref(),
-                        thread.metadata.folder_paths(),
-                        zzed_worktree_filter::is_active_thread(
-                            self.active_entry.as_ref(),
-                            &thread.metadata.thread_id,
-                        ),
-                    )
+                            zzed_current_checkout.as_ref(),
+                            thread.metadata.folder_paths(),
+                            zzed_worktree_filter::is_active_thread(
+                                self.active_entry.as_ref(),
+                                &thread.metadata.thread_id,
+                            ),
+                        )
                 });
 
                 for thread in &mut threads {
@@ -6782,6 +6782,7 @@ impl Sidebar {
             .menu({
                 let thread_id = thread.metadata.thread_id;
                 let markdown_title = Some(thread.metadata.display_title());
+                let agent_id = thread.metadata.agent_id.clone();
                 let rename_title = title;
                 move |_window, cx| {
                     let session_id = session_id.clone();
@@ -6790,6 +6791,7 @@ impl Sidebar {
                     let thread_workspace = thread_workspace.clone();
                     let markdown_title = markdown_title.clone();
                     let rename_title = rename_title.clone();
+                    let agent_id = agent_id.clone();
                     let folder_paths = folder_paths.clone();
                     ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
                         menu = menu.entry("Rename Title", None, {
@@ -6883,6 +6885,19 @@ impl Sidebar {
                                 ));
                             }
                         });
+
+                        if let Some(thread_workspace) = &thread_workspace {
+                            menu = agent_ui::zzed_thread_tab::extend_menu_with_continue(
+                                menu,
+                                &thread_workspace.downgrade(),
+                                Some(agent_ui::zzed_thread_tab::ContinueSource::from_history(
+                                    session_id.clone(),
+                                    markdown_title.clone().unwrap_or_default(),
+                                    agent_id.clone(),
+                                )),
+                                _cx,
+                            );
+                        }
 
                         if let Some(thread_workspace) = thread_workspace.clone() {
                             // Zzed: show this thread as a center tab.

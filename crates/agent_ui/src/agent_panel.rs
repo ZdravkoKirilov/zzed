@@ -5843,13 +5843,19 @@ impl AgentPanel {
                         }
 
                         // Zzed: also offered for an empty draft.
-                        if conversation_view.is_some() {
-                            menu = menu
-                                .action(
-                                    "Open Thread in Tab",
-                                    Box::new(zzed_thread_tab::OpenThreadInTab),
-                                )
-                                .separator();
+                        if let Some(conversation_view) = &conversation_view {
+                            menu = menu.action(
+                                "Open Thread in Tab",
+                                Box::new(zzed_thread_tab::OpenThreadInTab),
+                            );
+                            let source = zzed_thread_tab::ContinueSource::from_open_thread(
+                                conversation_view,
+                                cx,
+                            );
+                            menu = zzed_thread_tab::extend_menu_with_continue(
+                                menu, &workspace, source, cx,
+                            )
+                            .separator();
                         }
 
                         if !showing_terminal {

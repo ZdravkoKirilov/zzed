@@ -84,6 +84,10 @@ pub struct NewEphemeralThreadInTab {
 /// A little longer than the toast, so Undo can't race the deletion.
 const DISCARD_DELAY: Duration = Duration::from_secs(6);
 
+#[path = "zzed_continue_thread.rs"]
+pub mod zzed_continue_thread;
+pub use zzed_continue_thread::{ContinueInNewThread, ContinueSource, extend_menu_with_continue};
+
 #[path = "zzed_thread_target.rs"]
 mod zzed_thread_target;
 pub(crate) use zzed_thread_target::route_selection_to_last_focused_tab;
@@ -114,6 +118,7 @@ pub(super) fn init(cx: &mut App) {
                     move_active_tab_to_panel(workspace, window, cx);
                 })
                 .register_action(zzed_thread_target::toggle_picker)
+                .register_action(zzed_continue_thread::continue_panel_thread)
                 .register_action(|workspace, action: &NewThreadInTab, window, cx| {
                     new_thread_in_tab(workspace, action.agent.clone(), false, window, cx);
                 })
@@ -144,10 +149,58 @@ fn extend_new_item_menu(
         return menu;
     }
     let selected_agent = panel.read(cx).selected_agent(cx);
-    let agent_server_store = workspace.project().read(cx).agent_server_store().read(cx);
+    let agents = installed_agents(workspace.project(), cx);
+
+    let mut menu = menu.separator().header("New Agent Thread in Tab");
+
+    for (agent, label, icon_path) in &agents {
+        // The selected agent's entry carries the argument-less action, so the
+        // menu shows its keybinding.
+        let action = if *agent == selected_agent {
+            NewThreadInTab::default()
+        } else {
+            NewThreadInTab {
+                agent: Some(agent.id().0),
+            }
+        };
+        menu = menu.item(new_thread_menu_entry(
+            label.clone(),
+            icon_path.clone(),
+            Some(action.boxed_clone()),
+        ));
+    }
+    menu.submenu(
+        "New Ephemeral Thread in Tab",
+        move |mut menu, _window, _cx| {
+            for (agent, label, icon_path) in &agents {
+                let action = if *agent == selected_agent {
+                    NewEphemeralThreadInTab::default()
+                } else {
+                    NewEphemeralThreadInTab {
+                        agent: Some(agent.id().0),
+                    }
+                };
+                menu = menu.item(new_thread_menu_entry(
+                    label.clone(),
+                    icon_path.clone(),
+                    Some(action.boxed_clone()),
+                ));
+            }
+            menu
+        },
+    )
+}
+
+/// Zed Agent first, then the external agents by name: the list the agent
+/// panel's new-thread menu shows. The icon is `None` for Zed Agent and
+/// `Some(None)` for an external agent without an icon of its own.
+fn installed_agents(
+    project: &Entity<Project>,
+    cx: &App,
+) -> Vec<(Agent, SharedString, Option<Option<SharedString>>)> {
+    let agent_server_store = project.read(cx).agent_server_store().read(cx);
     let registry_store = project::AgentRegistryStore::try_global(cx);
     let registry_store = registry_store.as_ref().map(|store| store.read(cx));
-
     let mut agents = vec![(Agent::NativeAgent, SharedString::from("Zed Agent"), None)];
     let external_agents = agent_server_store
         .external_agents()
@@ -169,7 +222,6 @@ fn extend_new_item_menu(
         })
         .sorted_unstable_by_key(|(_, display_name, _)| display_name.to_lowercase())
         .collect::<Vec<_>>();
-
     agents.extend(
         external_agents
             .into_iter()
@@ -177,44 +229,7 @@ fn extend_new_item_menu(
                 (Agent::from(agent_id), display_name, Some(icon_path))
             }),
     );
-
-    let mut menu = menu.separator().header("New Agent Thread in Tab");
-    for (agent, label, icon_path) in &agents {
-        // The selected agent's entry carries the argument-less action, so the
-        // menu shows its keybinding.
-        let action = if *agent == selected_agent {
-            NewThreadInTab::default()
-        } else {
-            NewThreadInTab {
-                agent: Some(agent.id().0),
-            }
-        };
-        menu = menu.item(new_thread_menu_entry(
-            label.clone(),
-            icon_path.clone(),
-            action.boxed_clone(),
-        ));
-    }
-    menu.submenu(
-        "New Ephemeral Thread in Tab",
-        move |mut menu, _window, _cx| {
-            for (agent, label, icon_path) in &agents {
-                let action = if *agent == selected_agent {
-                    NewEphemeralThreadInTab::default()
-                } else {
-                    NewEphemeralThreadInTab {
-                        agent: Some(agent.id().0),
-                    }
-                };
-                menu = menu.item(new_thread_menu_entry(
-                    label.clone(),
-                    icon_path.clone(),
-                    action.boxed_clone(),
-                ));
-            }
-            menu
-        },
-    )
+    agents
 }
 
 /// `icon_path` is `None` for Zed Agent and `Some(None)` for an external agent
@@ -222,12 +237,14 @@ fn extend_new_item_menu(
 fn new_thread_menu_entry(
     label: SharedString,
     icon_path: Option<Option<SharedString>>,
-    action: Box<dyn Action>,
+    action: Option<Box<dyn Action>>,
 ) -> ContextMenuEntry {
-    let entry = ContextMenuEntry::new(label)
-        .action(action.boxed_clone())
-        .handler(move |window, cx| window.dispatch_action(action.boxed_clone(), cx))
-        .icon_color(Color::Muted);
+    let mut entry = ContextMenuEntry::new(label).icon_color(Color::Muted);
+    if let Some(action) = action {
+        entry = entry
+            .action(action.boxed_clone())
+            .handler(move |window, cx| window.dispatch_action(action.boxed_clone(), cx));
+    }
     match icon_path {
         None => entry.icon(IconName::ZedAgent),
         Some(Some(icon_path)) => entry.custom_icon_svg(icon_path),
@@ -814,6 +831,7 @@ impl Render for ZzedThreadTab {
             .on_action(cx.listener(Self::start_renaming))
             .on_action(cx.listener(Self::toggle_keep))
             .on_action(cx.listener(Self::copy_thread_reference))
+            .on_action(cx.listener(Self::continue_in_new_thread))
             .on_action(cx.listener(|this, _: &MoveThreadToPanel, window, cx| {
                 Self::move_to_panel(this.workspace.clone(), cx.entity(), window, cx)
             }))
@@ -854,6 +872,16 @@ impl Item for ZzedThreadTab {
                 move |action: &ToggleKeepThread, window, cx| {
                     self_handle
                         .update(cx, |this, cx| this.toggle_keep(action, window, cx))
+                        .ok();
+                }
+            })
+            .on_action({
+                let self_handle = self_handle.clone();
+                move |action: &ContinueInNewThread, window, cx| {
+                    self_handle
+                        .update(cx, |this, cx| {
+                            this.continue_in_new_thread(action, window, cx)
+                        })
                         .ok();
                 }
             })
@@ -945,6 +973,10 @@ impl Item for ZzedThreadTab {
             (
                 "Copy Thread Reference".into(),
                 Box::new(CopyThreadReference),
+            ),
+            (
+                "Continue in New Chat".into(),
+                Box::new(ContinueInNewThread::default()),
             ),
             ("Move to Agent Panel".into(), Box::new(MoveThreadToPanel)),
         ]
@@ -1200,22 +1232,7 @@ impl AgentPanel {
         if !self.has_open_project(cx) {
             return None;
         }
-        let previously_selected_agent = self.selected_agent.clone();
-        let agent = agent.unwrap_or_else(|| previously_selected_agent.clone());
-        let thread = self.create_agent_thread_with_server(
-            agent,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            AgentThreadSource::AgentPanel,
-            window,
-            cx,
-        );
-        self.set_selected_agent_and_persist(previously_selected_agent, cx);
-        Some(thread.conversation_view)
+        self.zzed_new_conversation_view_with_content(agent, None, window, cx)
     }
 
     fn zzed_show_conversation_view(

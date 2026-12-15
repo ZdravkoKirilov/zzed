@@ -54,9 +54,20 @@ pub(crate) fn resolve_thread_mention(
     project: &WeakEntity<Project>,
     cx: &mut App,
 ) -> Option<Task<Result<Mention>>> {
+    let transcript = thread_transcript(session_id, project, cx)?;
+    Some(cx.spawn(async move |_| Ok(text_mention(transcript.await))))
+}
+
+/// The condensed transcript of any agent's thread. Failing to load it gives a
+/// placeholder text rather than an error. `None` when the thread is unknown.
+pub(crate) fn thread_transcript(
+    session_id: &acp::SessionId,
+    project: &WeakEntity<Project>,
+    cx: &mut App,
+) -> Option<Task<String>> {
     if let Some(thread) = zzed_live_thread(session_id, cx) {
         let content = thread.read(cx).zzed_condensed_transcript(cx);
-        return Some(Task::ready(Ok(text_mention(content))));
+        return Some(Task::ready(content));
     }
 
     let metadata = ThreadMetadataStore::try_global(cx)?
@@ -90,14 +101,13 @@ pub(crate) fn resolve_thread_mention(
             cx,
         )
         .await;
-        let content = match loaded {
+        match loaded {
             Ok(content) => content,
             Err(error) => {
                 log::warn!("could not load referenced thread {title}: {error:#}");
                 format!("[Thread \"{title}\" could not be loaded: {error}]")
             }
-        };
-        Ok(text_mention(content))
+        }
     }))
 }
 
