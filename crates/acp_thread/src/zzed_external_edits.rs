@@ -25,7 +25,7 @@ use agent_client_protocol::v2::schema as acp_v2;
 use collections::HashMap;
 use gpui::{Context, Entity};
 use language::Buffer;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The files that running tool calls are editing.
 #[derive(Default)]
@@ -195,23 +195,51 @@ impl AcpThread {
         if self.action_log.read(cx).has_agent_changes(&buffer, cx) {
             return;
         }
-        let mut base = buffer.read(cx).text();
-        let mut changed = false;
-        for (old, new) in edit_pairs(call, path) {
-            let old = old.unwrap_or_default();
-            if old == new {
-                continue;
+        let text = buffer.read(cx).text();
+        // The tool's own old/new strings are the exact text it replaced, so try them first.
+        // Only fall back to the ACP diff if they don't match, so no edit is undone twice.
+        let mut base = raw_input_pair(call.raw_input.as_ref(), path)
+            .and_then(|(old, new)| undo_snippet(&text, &old, &new));
+        let pairs = edit_pairs(call, path);
+        if base.is_none() {
+            let mut undone_text = text.clone();
+            let mut changed = false;
+            for (old, new) in &pairs {
+                let old = old.as_deref().unwrap_or_default();
+                if old == new {
+                    continue;
+                }
+                if let Some(undone) = undo_snippet(&undone_text, old, new) {
+                    undone_text = undone;
+                    changed = true;
+                }
             }
-            if let Some(undone) = undo_snippet(&base, &old, &new) {
-                base = undone;
-                changed = true;
+            base = changed.then_some(undone_text);
+        }
+        let Some(base) = base else {
+            if !pairs.is_empty() {
+                let details = pairs
+                    .iter()
+                    .map(|(old, new)| {
+                        let old = old.as_deref().unwrap_or_default();
+                        format!(
+                            "old ({} bytes) {:?}, new ({} bytes) {:?}, found {} times",
+                            old.len(),
+                            old.chars().take(120).collect::<String>(),
+                            new.len(),
+                            new.chars().take(120).collect::<String>(),
+                            if new.is_empty() { 0 } else { text.matches(new.as_str()).count() },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                log::warn!("zzed: couldn't credit agent edit to {path:?}: {details}");
             }
-        }
-        if changed {
-            self.action_log.update(cx, |log, cx| {
-                log.set_external_agent_edit_base(buffer, &base, cx)
-            });
-        }
+            return;
+        };
+        self.action_log.update(cx, |log, cx| {
+            log.set_external_agent_edit_base(buffer, &base, cx)
+        });
     }
 }
 
@@ -266,6 +294,23 @@ fn edit_pairs(call: &ToolCall, path: &PathBuf) -> Vec<(Option<String>, String)> 
         .collect()
 }
 
+/// The old and new text from an edit tool's input, if it edits `path`: Droid sends
+/// `old_str`/`new_str`, Claude Code `old_string`/`new_string`.
+fn raw_input_pair(raw_input: Option<&serde_json::Value>, path: &Path) -> Option<(String, String)> {
+    let input = raw_input?.as_object()?;
+    let string = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| input.get(*key).and_then(|value| value.as_str()))
+    };
+    let input_path = string(&["file_path", "filePath", "path"])?;
+    if Path::new(input_path) != path {
+        return None;
+    }
+    let old = string(&["old_str", "old_string"])?;
+    let new = string(&["new_str", "new_string"])?;
+    (old != new).then(|| (old.to_string(), new.to_string()))
+}
+
 /// Undo one agent edit on `base`: the text after the edit becomes the text before it.
 /// Agents report diffs differently (the whole file, a snippet, with or without the
 /// trailing newline, with CRLF line endings), so try each shape in turn.
@@ -284,6 +329,32 @@ fn undo_snippet(base: &str, old: &str, new: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_input_pair_reads_droid_and_claude_code_inputs() {
+        let path = Path::new("/repo/src/main.rs");
+        let droid = serde_json::json!({
+            "file_path": "/repo/src/main.rs",
+            "old_str": "use std::{",
+            "new_str": "// test comment\nuse std::{",
+        });
+        assert_eq!(
+            raw_input_pair(Some(&droid), path),
+            Some(("use std::{".to_string(), "// test comment\nuse std::{".to_string()))
+        );
+        let claude_code = serde_json::json!({
+            "file_path": "/repo/src/main.rs",
+            "old_string": "a",
+            "new_string": "b",
+        });
+        assert_eq!(
+            raw_input_pair(Some(&claude_code), path),
+            Some(("a".to_string(), "b".to_string()))
+        );
+        assert_eq!(raw_input_pair(Some(&claude_code), Path::new("/repo/other.rs")), None);
+        assert_eq!(raw_input_pair(Some(&serde_json::json!({"path": "/repo/src/main.rs"})), path), None);
+        assert_eq!(raw_input_pair(None, path), None);
+    }
 
     #[test]
     fn undo_snippet_whole_file() {
