@@ -36,6 +36,7 @@ pub mod threads_archive_view;
 mod ui;
 mod unicode_confusables;
 mod zzed_quote;
+pub mod zzed_thread_reference;
 
 use std::rc::Rc;
 use std::sync::Arc;

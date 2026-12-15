@@ -51,6 +51,9 @@ actions!(
         /// Switches the thread in this tab between kept (listed in the sidebar
         /// and history) and ephemeral (hidden, deleted when its tab closes).
         ToggleKeepThread,
+        /// Copies a link to this thread; pasted into another chat, it brings
+        /// in this thread's conversation.
+        CopyThreadReference,
     ]
 );
 
@@ -779,6 +782,23 @@ fn agent_icon(
     }
 }
 
+impl ZzedThreadTab {
+    fn copy_thread_reference(
+        &mut self,
+        _: &CopyThreadReference,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root_thread) = &self.root_thread else {
+            return;
+        };
+        let session_id = root_thread.read(cx).session_id().clone();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            crate::zzed_thread_reference::thread_reference_link(session_id, self.title.clone()),
+        ));
+    }
+}
+
 impl EventEmitter<ItemEvent> for ZzedThreadTab {}
 
 impl Focusable for ZzedThreadTab {
@@ -793,6 +813,7 @@ impl Render for ZzedThreadTab {
             .key_context("ZzedThreadTab")
             .on_action(cx.listener(Self::start_renaming))
             .on_action(cx.listener(Self::toggle_keep))
+            .on_action(cx.listener(Self::copy_thread_reference))
             .on_action(cx.listener(|this, _: &MoveThreadToPanel, window, cx| {
                 Self::move_to_panel(this.workspace.clone(), cx.entity(), window, cx)
             }))
@@ -833,6 +854,16 @@ impl Item for ZzedThreadTab {
                 move |action: &ToggleKeepThread, window, cx| {
                     self_handle
                         .update(cx, |this, cx| this.toggle_keep(action, window, cx))
+                        .ok();
+                }
+            })
+            .on_action({
+                let self_handle = self_handle.clone();
+                move |action: &CopyThreadReference, window, cx| {
+                    self_handle
+                        .update(cx, |this, cx| {
+                            this.copy_thread_reference(action, window, cx)
+                        })
                         .ok();
                 }
             })
@@ -911,6 +942,10 @@ impl Item for ZzedThreadTab {
         vec![
             ("Rename".into(), Box::new(RenameThreadTab)),
             (keep_label.into(), Box::new(ToggleKeepThread)),
+            (
+                "Copy Thread Reference".into(),
+                Box::new(CopyThreadReference),
+            ),
             ("Move to Agent Panel".into(), Box::new(MoveThreadToPanel)),
         ]
     }

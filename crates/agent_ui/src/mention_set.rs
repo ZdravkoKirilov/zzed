@@ -640,6 +640,12 @@ impl MentionSet {
         id: acp::SessionId,
         cx: &mut Context<Self>,
     ) -> Task<Result<Mention>> {
+        // Zzed: any agent's thread, as a condensed transcript.
+        if let Some(task) =
+            crate::zzed_thread_reference::resolve_thread_mention(&id, &self.project, cx)
+        {
+            return task;
+        }
         let Some(thread_store) = self.thread_store.clone() else {
             return Task::ready(Err(anyhow!(
                 "Thread mentions are only supported for the native agent"

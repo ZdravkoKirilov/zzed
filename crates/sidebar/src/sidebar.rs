@@ -6870,6 +6870,20 @@ impl Sidebar {
                             });
                         }
 
+                        // Zzed: a link that pulls this thread into another chat.
+                        menu = menu.entry("Copy Thread Reference", None, {
+                            let session_id = session_id.clone();
+                            let title = markdown_title.clone().unwrap_or_default();
+                            move |_window, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    agent_ui::zzed_thread_reference::thread_reference_link(
+                                        session_id.clone(),
+                                        title.clone(),
+                                    ),
+                                ));
+                            }
+                        });
+
                         if let Some(thread_workspace) = thread_workspace.clone() {
                             // Zzed: show this thread as a center tab.
                             menu = menu.entry("Open in Tab", None, move |window, cx| {

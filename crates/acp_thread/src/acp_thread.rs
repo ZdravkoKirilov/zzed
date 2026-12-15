@@ -11,6 +11,8 @@ pub mod notices;
 pub mod prompt_capabilities;
 pub mod subagents;
 mod zzed_external_edits;
+mod zzed_transcript;
+pub use zzed_transcript::{ZZED_MAX_TRANSCRIPT_BYTES, zzed_live_thread};
 mod submission;
 mod terminal;
 pub use ::terminal::HeadlessTerminal;
@@ -4140,6 +4142,8 @@ impl AcpThread {
         mut prompt_capabilities_rx: watch::Receiver<acp_v2::PromptCapabilities>,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Zzed: lets thread references find this thread while it's open.
+        zzed_transcript::register_live_thread(&session_id, cx);
         let prompt_capabilities = prompt_capabilities_rx.borrow().clone();
         let task = cx.spawn::<_, anyhow::Result<()>>(async move |this, cx| {
             loop {
