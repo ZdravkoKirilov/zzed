@@ -1207,6 +1207,7 @@ mod tests {
             tool_permissions: Default::default(),
             sandbox_permissions: Default::default(),
             show_turn_stats: false,
+            message_index_strip: true,
             show_merge_conflict_indicator: true,
             auto_generate_thread_titles: true,
             max_idle_retained_threads: 5,

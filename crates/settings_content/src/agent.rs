@@ -389,6 +389,11 @@ pub struct AgentSettingsContent {
     ///
     /// Default: false
     pub show_turn_stats: Option<bool>,
+    /// Whether to show a strip of user-prompt markers along the right edge of
+    /// the agent thread. Click a marker to jump to that prompt.
+    ///
+    /// Default: true
+    pub message_index_strip: Option<bool>,
     /// Whether to show the merge conflict indicator in the status bar
     /// that offers to resolve conflicts using the agent.
     ///

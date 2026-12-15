@@ -8735,6 +8735,87 @@ impl ThreadView {
         cx.notify();
     }
 
+    /// A column of ticks over the thread's right edge, one per user prompt.
+    /// Clicking a tick scrolls to its prompt; the prompt that owns the top of
+    /// the viewport is drawn in the accent color.
+    fn render_message_index_strip(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if !AgentSettings::get_global(cx).message_index_strip {
+            return None;
+        }
+
+        let prompts: Vec<(usize, SharedString)> = self
+            .thread
+            .read(cx)
+            .entries()
+            .iter()
+            .enumerate()
+            .filter_map(|(entry_ix, entry)| match entry {
+                AgentThreadEntry::UserMessage(message) => {
+                    let markdown = message.content.to_markdown(cx);
+                    let first_line = markdown
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .unwrap_or_default();
+                    Some((entry_ix, util::truncate_and_trailoff(first_line, 80).into()))
+                }
+                _ => None,
+            })
+            .collect();
+        if prompts.len() < 2 {
+            return None;
+        }
+
+        let top_ix = self.list_state.logical_scroll_top().item_ix;
+        let current = prompts
+            .iter()
+            .rposition(|(entry_ix, _)| *entry_ix <= top_ix)
+            .unwrap_or(0);
+        let colors = cx.theme().colors();
+        let (accent, muted, hovered) = (colors.text_accent, colors.border, colors.text_muted);
+
+        let ticks = prompts
+            .into_iter()
+            .enumerate()
+            .map(|(n, (entry_ix, preview))| {
+                let color = if n == current { accent } else { muted };
+                // The row is the click target; the bar inside is what you see.
+                // Rows shrink toward `min_h` once the strip hits its max height.
+                h_flex()
+                    .id(("message-index-tick", n))
+                    .h(px(9.))
+                    .min_h(px(2.))
+                    .flex_shrink(1.)
+                    .items_center()
+                    .group("message-index-tick")
+                    .cursor_pointer()
+                    .tooltip(Tooltip::text(preview))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.scroll_to_entry(entry_ix, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .h(px(3.))
+                            .max_h_full()
+                            .rounded_xs()
+                            .bg(color)
+                            .group_hover("message-index-tick", move |style| style.bg(hovered)),
+                    )
+            });
+
+        Some(
+            v_flex()
+                .id("message-index-strip")
+                .absolute()
+                .top_2()
+                .right_4()
+                .max_h(relative(0.5))
+                .children(ticks)
+                .into_any_element(),
+        )
+    }
+
     fn handle_feedback_click(
         &mut self,
         feedback: ThreadFeedback,
@@ -14423,7 +14504,9 @@ impl Render for ThreadView {
                 if has_messages {
                     this.flex_1()
                         .size_full()
+                        .relative()
                         .child(self.render_entries(cx))
+                        .children(self.render_message_index_strip(cx))
                         .vertical_scrollbar_for(&list_state, window, cx)
                         .into_any()
                 } else {

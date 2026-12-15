@@ -1424,6 +1424,11 @@
     //
     // Default: false
     "show_turn_stats": false,
+    // Whether to show a strip of user-prompt markers along the right edge of
+    // the agent thread. Click a marker to jump to that prompt.
+    //
+    // Default: true
+    "message_index_strip": true,
     // Whether to show the merge conflict indicator in the status bar
     // that offers to resolve conflicts using the agent.
     //
