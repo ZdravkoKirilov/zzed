@@ -1668,9 +1668,21 @@ impl Sidebar {
             }
         }
 
+        // Zzed: in current-worktree mode, only the active workspace's project.
+        let zzed_active_project_known = active_workspace
+            .as_ref()
+            .is_some_and(|active| groups.iter().any(|group| group.workspaces.contains(active)));
         for group in &groups {
             let group_key = &group.key;
             let group_workspaces = &group.workspaces;
+            if zzed_worktree_filter::hides_project(
+                zzed_active_project_known,
+                group_workspaces,
+                active_workspace.as_ref(),
+                cx,
+            ) {
+                continue;
+            }
 
             let workspace_by_path_list: HashMap<PathList, &Entity<Workspace>> = group_workspaces
                 .iter()

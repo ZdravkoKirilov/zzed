@@ -38,6 +38,21 @@ fn show_all_threads(cx: &App) -> bool {
         .is_some_and(|state| state.show_all)
 }
 
+/// In current-worktree mode the sidebar lists only the active workspace's
+/// project. If the active workspace belongs to no project (nothing open),
+/// every project stays so the sidebar isn't empty.
+pub(crate) fn hides_project(
+    active_project_known: bool,
+    group_workspaces: &[Entity<Workspace>],
+    active_workspace: Option<&Entity<Workspace>>,
+    cx: &App,
+) -> bool {
+    if show_all_threads(cx) || !active_project_known {
+        return false;
+    }
+    !active_workspace.is_some_and(|active| group_workspaces.contains(active))
+}
+
 /// The checkout whose threads a project group shows: the active workspace if
 /// it's in this group, else the group's first open workspace, else the
 /// group's main checkout. `None` means show everything.
@@ -91,9 +106,9 @@ pub(crate) fn is_active_terminal(
 pub(crate) fn render_toggle(cx: &mut Context<Sidebar>) -> impl IntoElement {
     let show_all = show_all_threads(cx);
     let tooltip = if show_all {
-        "Showing threads from all worktrees"
+        "Showing all projects and worktrees"
     } else {
-        "Showing this worktree's threads only"
+        "Showing this project's current worktree only"
     };
     IconButton::new("zzed-worktree-filter", IconName::GitWorktree)
         .icon_size(IconSize::Small)
