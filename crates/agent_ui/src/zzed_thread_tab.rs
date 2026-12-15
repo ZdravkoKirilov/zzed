@@ -421,11 +421,30 @@ impl Item for ZzedThreadTab {
     }
 
     fn tab_icon(&self, _window: &Window, cx: &App) -> Option<Icon> {
-        let icon = match self.conversation_view.read(cx).agent_key() {
-            Agent::NativeAgent => IconName::ZedAgent,
-            _ => IconName::Sparkle,
+        let agent_id = match self.conversation_view.read(cx).agent_key() {
+            Agent::Custom { id } => id.clone(),
+            _ => return Some(Icon::new(IconName::ZedAgent)),
         };
-        Some(Icon::new(icon))
+        // Same sources as the agent panel's new-thread menu: the installed
+        // agent server first, then the ACP registry.
+        let icon_path = self.workspace.upgrade().and_then(|workspace| {
+            let project = workspace.read(cx).project().read(cx);
+            project
+                .agent_server_store()
+                .read(cx)
+                .agent_icon(&agent_id)
+                .or_else(|| {
+                    project::AgentRegistryStore::try_global(cx)?
+                        .read(cx)
+                        .agent(&agent_id)?
+                        .icon_path()
+                        .cloned()
+                })
+        });
+        Some(match icon_path {
+            Some(icon_path) => Icon::from_external_svg(icon_path),
+            None => Icon::new(IconName::Sparkle),
+        })
     }
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
