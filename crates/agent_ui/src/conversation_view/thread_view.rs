@@ -8289,6 +8289,13 @@ impl ThreadView {
         let quote = markdown.read(cx).selected_markdown()?;
         let markdown_id = markdown.entity_id();
 
+        // `element_hover` is semi-transparent, so lay it over the popover's own
+        // surface instead of replacing it, or the thread shows through on hover.
+        let colors = cx.theme().colors();
+        let hover_bg = colors
+            .elevated_surface_background
+            .blend(colors.element_hover);
+
         let button = h_flex()
             .id("reply-to-selection")
             .elevation_2(cx)
@@ -8296,7 +8303,7 @@ impl ThreadView {
             .py_0p5()
             .gap_1()
             .cursor_pointer()
-            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .hover(move |style| style.bg(hover_bg))
             .child(
                 Icon::new(IconName::Quote)
                     .size(IconSize::XSmall)
