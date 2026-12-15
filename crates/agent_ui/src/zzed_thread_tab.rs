@@ -12,19 +12,21 @@ use std::rc::Rc;
 use acp_thread::{AcpThread, AcpThreadEvent};
 use anyhow::{Context as _, Result};
 use collections::HashMap;
+use editor::{Editor, EditorEvent, actions::SelectAll};
 use gpui::{
-    Action, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    Global, IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task,
-    TaskExt as _, WeakEntity, Window, actions, div,
+    Action, AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, Global, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
+    Task, TaskExt as _, WeakEntity, Window, actions, div,
 };
 use itertools::Itertools as _;
 use project::{AgentId, Project};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use ui::{
-    ActiveTheme as _, Color, ContextMenu, ContextMenuEntry, Icon, IconName, InteractiveElement as _,
+    ActiveTheme as _, Color, ContextMenu, ContextMenuEntry, FluentBuilder as _, Icon, IconName,
+    InteractiveElement as _, Label, LabelCommon as _,
 };
-use workspace::item::{Item, ItemEvent, SerializableItem};
+use workspace::item::{Item, ItemEvent, SerializableItem, TabContentParams};
 use workspace::{
     ItemId, SaveIntent, Workspace, WorkspaceId, ZzedNewItemMenuExtension, delete_unloaded_items,
 };
@@ -41,6 +43,8 @@ actions!(
         OpenThreadInTab,
         /// Moves the focused agent thread tab back into the agent panel.
         MoveThreadToPanel,
+        /// Renames the agent thread shown in this tab.
+        RenameThreadTab,
     ]
 );
 
@@ -280,6 +284,15 @@ fn move_active_tab_to_panel(
     let Some(tab) = workspace.active_item_as::<ZzedThreadTab>(cx) else {
         return;
     };
+    move_tab_to_panel(workspace, tab, window, cx);
+}
+
+fn move_tab_to_panel(
+    workspace: &mut Workspace,
+    tab: Entity<ZzedThreadTab>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
         return;
     };
@@ -327,6 +340,9 @@ pub struct ZzedThreadTab {
     workspace: WeakEntity<Workspace>,
     title: SharedString,
     root_thread: Option<Entity<AcpThread>>,
+    self_handle: WeakEntity<Self>,
+    rename_editor: Option<Entity<Editor>>,
+    _rename_editor_subscription: Option<Subscription>,
     _root_thread_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -347,18 +363,26 @@ impl ZzedThreadTab {
                 tab,
             },
         );
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe(&conversation_view, |this, _, cx| this.refresh(cx)),
             cx.subscribe(&conversation_view, |this, _, _: &RootThreadUpdated, cx| {
                 this.refresh(cx)
             }),
         ];
+        // A rename is stored as the thread's title override, which agents
+        // that can't rename sessions (Claude Code, Droid) never echo back.
+        if let Some(store) = ThreadMetadataStore::try_global(cx) {
+            subscriptions.push(cx.observe(&store, |this, _, cx| this.refresh(cx)));
+        }
         let mut this = Self {
             thread_id,
             conversation_view,
             workspace,
             title,
             root_thread: None,
+            self_handle: cx.weak_entity(),
+            rename_editor: None,
+            _rename_editor_subscription: None,
             _root_thread_subscription: None,
             _subscriptions: subscriptions,
         };
@@ -383,11 +407,96 @@ impl ZzedThreadTab {
             self.root_thread = root_thread;
         }
 
-        let title = self.conversation_view.read(cx).title(cx);
+        let title_override = ThreadMetadataStore::try_global(cx).and_then(|store| {
+            store
+                .read(cx)
+                .entry(self.thread_id)
+                .and_then(|metadata| metadata.title_override.clone())
+        });
+        let title = title_override.unwrap_or_else(|| self.conversation_view.read(cx).title(cx));
         if title != self.title {
             self.title = title;
             cx.emit(ItemEvent::UpdateTab);
         }
+    }
+}
+
+impl ZzedThreadTab {
+    /// Same inline editor as renaming a terminal tab.
+    fn start_renaming(&mut self, _: &RenameThreadTab, window: &mut Window, cx: &mut Context<Self>) {
+        let rename_editor = cx.new(|cx| Editor::single_line(window, cx));
+        let rename_editor_subscription = cx.subscribe_in(&rename_editor, window, {
+            let rename_editor = rename_editor.clone();
+            move |_this, _, event, window, cx| {
+                if let EditorEvent::Blurred = event {
+                    // Defer to let focus settle (avoids canceling during double-click).
+                    let rename_editor = rename_editor.clone();
+                    cx.defer_in(window, move |this, window, cx| {
+                        let still_current = this
+                            .rename_editor
+                            .as_ref()
+                            .is_some_and(|current| current == &rename_editor);
+                        if still_current && !rename_editor.focus_handle(cx).is_focused(window) {
+                            this.finish_renaming(false, window, cx);
+                        }
+                    });
+                }
+            }
+        });
+        let current_title = self.title.clone();
+        rename_editor.update(cx, |editor, cx| {
+            editor.set_text(current_title, window, cx);
+            editor.select_all(&SelectAll, window, cx);
+            editor.focus_handle(cx).focus(window, cx);
+        });
+        self.rename_editor = Some(rename_editor);
+        self._rename_editor_subscription = Some(rename_editor_subscription);
+        cx.notify();
+    }
+
+    fn finish_renaming(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.rename_editor.take() else {
+            return;
+        };
+        self._rename_editor_subscription = None;
+        let new_title = editor.read(cx).text(cx).trim().to_string();
+        if save && !new_title.is_empty() && new_title != self.title.as_ref() {
+            let new_title = SharedString::from(new_title);
+            // The thread view's rename updates the panel header, the stored
+            // title override and, where the agent supports it, the session.
+            match self.conversation_view.read(cx).root_thread_view() {
+                Some(thread_view) => thread_view.update(cx, |thread_view, cx| {
+                    thread_view.rename(new_title, window, cx);
+                }),
+                None => {
+                    if let Some(store) = ThreadMetadataStore::try_global(cx) {
+                        let thread_id = self.thread_id;
+                        store.update(cx, |store, cx| {
+                            store.set_title_override(thread_id, new_title, cx);
+                        });
+                    }
+                }
+            }
+            self.refresh(cx);
+        }
+        cx.notify();
+        self.conversation_view.focus_handle(cx).focus(window, cx);
+    }
+}
+
+impl ZzedThreadTab {
+    /// Handles "Move to Agent Panel" for this tab, which needn't be the active
+    /// one when it comes from the tab's right-click menu. Deferred because
+    /// closing the tab reads it, and it's mid-update here.
+    fn move_to_panel(tab: Entity<Self>, window: &mut Window, cx: &mut App) {
+        let workspace = tab.read(cx).workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    move_tab_to_panel(workspace, tab, window, cx)
+                })
+                .ok();
+        });
     }
 }
 
@@ -403,6 +512,10 @@ impl Render for ZzedThreadTab {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .key_context("ZzedThreadTab")
+            .on_action(cx.listener(Self::start_renaming))
+            .on_action(cx.listener(|_, _: &MoveThreadToPanel, window, cx| {
+                Self::move_to_panel(cx.entity(), window, cx)
+            }))
             .size_full()
             .bg(cx.theme().colors().panel_background)
             .child(self.conversation_view.clone())
@@ -414,6 +527,71 @@ impl Item for ZzedThreadTab {
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
         self.title.clone()
+    }
+
+    fn tab_content(&self, params: TabContentParams, _window: &Window, cx: &App) -> AnyElement {
+        let self_handle = self.self_handle.clone();
+        div()
+            .relative()
+            // An inactive tab's content isn't rendered, so the tab itself
+            // handles the rename action dispatched from its context menu.
+            .when(!params.selected, |this| {
+                this.track_focus(&self.conversation_view.focus_handle(cx))
+            })
+            .on_action({
+                let self_handle = self_handle.clone();
+                move |action: &RenameThreadTab, window, cx| {
+                    self_handle
+                        .update(cx, |this, cx| this.start_renaming(action, window, cx))
+                        .ok();
+                }
+            })
+            .on_action(move |_: &MoveThreadToPanel, window, cx| {
+                if let Some(tab) = self_handle.upgrade() {
+                    Self::move_to_panel(tab, window, cx);
+                }
+            })
+            .child(
+                Label::new(self.title.clone())
+                    .single_line()
+                    .color(params.text_color())
+                    .when(self.rename_editor.is_some(), |label| label.alpha(0.)),
+            )
+            .when_some(self.rename_editor.clone(), |this, editor| {
+                let confirm_handle = self.self_handle.clone();
+                let cancel_handle = self.self_handle.clone();
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .child(editor)
+                        .on_action(move |_: &menu::Confirm, window, cx| {
+                            confirm_handle
+                                .update(cx, |this, cx| this.finish_renaming(true, window, cx))
+                                .ok();
+                        })
+                        .on_action(move |_: &menu::Cancel, window, cx| {
+                            cancel_handle
+                                .update(cx, |this, cx| this.finish_renaming(false, window, cx))
+                                .ok();
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    // The pane opens the rename editor on double-click when this entry exists.
+    fn tab_extra_context_menu_actions(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Vec<(SharedString, Box<dyn Action>)> {
+        vec![
+            ("Rename".into(), Box::new(RenameThreadTab)),
+            ("Move to Agent Panel".into(), Box::new(MoveThreadToPanel)),
+        ]
     }
 
     fn tab_tooltip_text(&self, _cx: &App) -> Option<SharedString> {
