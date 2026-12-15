@@ -47,6 +47,7 @@ pub struct ThreadItem {
     title_generating: bool,
     highlight_positions: Vec<usize>,
     timestamp: SharedString,
+    zzed_open_in_tab: bool,
     notified: bool,
     status: AgentThreadStatus,
     selected: bool,
@@ -81,6 +82,7 @@ impl ThreadItem {
             title_generating: false,
             highlight_positions: Vec::new(),
             timestamp: "".into(),
+            zzed_open_in_tab: false,
             notified: false,
             status: AgentThreadStatus::default(),
             selected: false,
@@ -103,6 +105,12 @@ impl ThreadItem {
 
     pub fn timestamp(mut self, timestamp: impl Into<SharedString>) -> Self {
         self.timestamp = timestamp.into();
+        self
+    }
+
+    /// Zzed: marks a thread that is open as a center tab.
+    pub fn open_in_tab(mut self, open_in_tab: bool) -> Self {
+        self.zzed_open_in_tab = open_in_tab;
         self
     }
 
@@ -414,11 +422,13 @@ impl RenderOnce for ThreadItem {
 
         let has_worktree = !linked_worktrees.is_empty();
 
+        let open_in_tab = self.zzed_open_in_tab;
         let has_metadata = has_project_name
             || has_project_paths
             || has_worktree
             || has_diff_stats
-            || has_timestamp;
+            || has_timestamp
+            || open_in_tab;
 
         v_flex()
             .id(self.id.clone())
@@ -603,6 +613,22 @@ impl RenderOnce for ThreadItem {
                                 Label::new(timestamp.clone())
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
+                            )
+                        })
+                        .when(open_in_tab, |this| {
+                            this.when(has_timestamp || has_diff_stats, |this| {
+                                this.child(dot_separator())
+                            })
+                            .child(
+                                div()
+                                    .id("open-in-tab")
+                                    .flex_shrink_0()
+                                    .child(
+                                        Icon::new(IconName::Tab)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                    .tooltip(Tooltip::text("Open in a tab")),
                             )
                         }),
                 )

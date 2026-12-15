@@ -418,6 +418,23 @@ struct RegisteredTab {
 
 impl Global for ZzedThreadTabRegistry {}
 
+/// Whether `thread_id` is open as a tab, for the sidebar's marker.
+pub fn is_open_in_tab(thread_id: ThreadId, cx: &App) -> bool {
+    cx.try_global::<ZzedThreadTabRegistry>()
+        .and_then(|registry| registry.tabs.get(&thread_id))
+        .is_some_and(|registered| registered.tab.upgrade().is_some())
+}
+
+/// The sidebar rebuilds when the metadata store notifies. Deferred because
+/// tabs open and close while other entities are being updated.
+fn notify_tabs_changed(cx: &mut App) {
+    cx.defer(|cx| {
+        if let Some(store) = ThreadMetadataStore::try_global(cx) {
+            store.update(cx, |_, cx| cx.notify());
+        }
+    });
+}
+
 /// If `thread_id` is open in a tab of `workspace`, activates that tab and
 /// returns true. Activation is deferred because callers may be inside an
 /// update of the workspace or the thread itself.
@@ -557,6 +574,7 @@ fn unregister_tab(thread_id: ThreadId, tab_id: EntityId, cx: &mut App) {
         .is_some_and(|registered| registered.tab.entity_id() == tab_id)
     {
         registry.tabs.remove(&thread_id);
+        notify_tabs_changed(cx);
     }
 }
 
@@ -589,6 +607,7 @@ impl ZzedThreadTab {
                 tab,
             },
         );
+        notify_tabs_changed(cx);
         let mut subscriptions = vec![
             cx.observe(&conversation_view, |this, _, cx| this.refresh(cx)),
             cx.subscribe(&conversation_view, |this, _, _: &RootThreadUpdated, cx| {
@@ -1028,6 +1047,7 @@ impl Item for ZzedThreadTab {
                         .is_some_and(|registered| registered.tab.upgrade().is_none())
                     {
                         registry.tabs.remove(&thread_id);
+                        notify_tabs_changed(cx);
                     }
                 }
                 if is_ephemeral(thread_id, cx) {

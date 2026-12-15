@@ -6604,6 +6604,10 @@ impl Sidebar {
             })
             .worktrees(worktrees)
             .timestamp(timestamp)
+            .open_in_tab(agent_ui::zzed_thread_tab::is_open_in_tab(
+                thread.metadata.thread_id,
+                cx,
+            ))
             .highlight_positions(thread.highlight_positions.to_vec())
             .title_generating(title_generating)
             .notified(has_notification)
