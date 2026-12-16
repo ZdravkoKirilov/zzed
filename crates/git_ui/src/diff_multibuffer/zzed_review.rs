@@ -284,6 +284,13 @@ impl DiffMultibuffer {
                         .collect()
                 })
                 .unwrap_or_default();
+            if let Some(key) = key.clone() {
+                let db = ZzedReviewDb::global(cx);
+                cx.background_spawn(async move {
+                    db.touch_viewed_files(key.repo, key.branch, key.base).await
+                })
+                .detach_and_log_err(cx);
+            }
             self.zzed_review.folded.clear();
             self.zzed_review.github = GitHubLink::Off;
             self.zzed_review.github_fetched_at = None;
@@ -868,16 +875,35 @@ pub(crate) struct ZzedReviewDb(ThreadSafeConnection);
 impl Domain for ZzedReviewDb {
     const NAME: &str = stringify!(ZzedReviewDb);
 
-    const MIGRATIONS: &[&str] = &[sql!(
-        CREATE TABLE zzed_viewed_files (
-            repo TEXT NOT NULL,
-            branch TEXT NOT NULL,
-            base TEXT NOT NULL,
-            path TEXT NOT NULL,
-            fingerprint TEXT NOT NULL,
-            PRIMARY KEY(repo, branch, base, path)
-        ) STRICT;
-    )];
+    const MIGRATIONS: &[&str] = &[
+        sql!(
+            CREATE TABLE zzed_viewed_files (
+                repo TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                base TEXT NOT NULL,
+                path TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                PRIMARY KEY(repo, branch, base, path)
+            ) STRICT;
+        ),
+        // When the file was marked viewed or its review last opened, so rows of
+        // branches nobody reviews anymore can be dropped.
+        sql!(ALTER TABLE zzed_viewed_files ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;),
+        sql!(UPDATE zzed_viewed_files SET updated_at = unixepoch();),
+    ];
+}
+
+/// Viewed files whose review nobody opened for this long are forgotten.
+const VIEWED_FILES_RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
+
+/// Drops viewed files of reviews untouched for [`VIEWED_FILES_RETENTION_SECONDS`].
+pub(crate) fn zzed_prune_viewed_files(cx: &App) {
+    let db = ZzedReviewDb::global(cx);
+    cx.background_spawn(async move {
+        db.delete_viewed_files_before(VIEWED_FILES_RETENTION_SECONDS)
+            .await
+    })
+    .detach_and_log_err(cx);
 }
 
 db::static_connection!(ZzedReviewDb, []);
@@ -892,8 +918,21 @@ impl ZzedReviewDb {
 
     query! {
         async fn mark_viewed(repo: String, branch: String, base: String, path: String, fingerprint: String) -> Result<()> {
-            INSERT OR REPLACE INTO zzed_viewed_files(repo, branch, base, path, fingerprint)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO zzed_viewed_files(repo, branch, base, path, fingerprint, updated_at)
+            VALUES (?, ?, ?, ?, ?, unixepoch())
+        }
+    }
+
+    query! {
+        async fn touch_viewed_files(repo: String, branch: String, base: String) -> Result<()> {
+            UPDATE zzed_viewed_files SET updated_at = unixepoch()
+            WHERE repo = ? AND branch = ? AND base = ?
+        }
+    }
+
+    query! {
+        async fn delete_viewed_files_before(age_seconds: i64) -> Result<()> {
+            DELETE FROM zzed_viewed_files WHERE updated_at < unixepoch() - ?
         }
     }
 
@@ -908,6 +947,35 @@ impl ZzedReviewDb {
 mod tests {
     use super::is_test_path;
     use util::rel_path::rel_path;
+
+    #[gpui::test]
+    async fn test_prunes_viewed_files_by_age() {
+        let db = super::ZzedReviewDb::open_test_db("test_prunes_viewed_files_by_age").await;
+        let key = || {
+            (
+                "local:/repo".to_string(),
+                "main".to_string(),
+                "head".to_string(),
+            )
+        };
+        let (repo, branch, base) = key();
+        db.mark_viewed(repo, branch, base, "a.rs".into(), "fingerprint".into())
+            .await
+            .unwrap();
+        let viewed = || {
+            let (repo, branch, base) = key();
+            db.viewed_files(repo, branch, base).unwrap()
+        };
+
+        db.delete_viewed_files_before(60).await.unwrap();
+        assert_eq!(viewed().len(), 1, "a fresh row survives");
+
+        let (repo, branch, base) = key();
+        db.touch_viewed_files(repo, branch, base).await.unwrap();
+        // A negative age puts the cutoff in the future, as if the row were old.
+        db.delete_viewed_files_before(-60).await.unwrap();
+        assert!(viewed().is_empty(), "an old row is dropped");
+    }
 
     #[test]
     fn recognizes_test_files() {

@@ -41,7 +41,7 @@ use ztracing::instrument;
 mod zzed_review;
 #[cfg(test)]
 pub(crate) use zzed_review::ZzedCodeFocusHighlight;
-pub(crate) use zzed_review::{GitHubLink, ReviewChapter, is_test_path};
+pub(crate) use zzed_review::{GitHubLink, ReviewChapter, is_test_path, zzed_prune_viewed_files};
 
 /// Loading every changed file at once makes the first one land no sooner than the
 /// last, leaving a large diff on a spinner. Throughput flattens past this point.
