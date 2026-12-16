@@ -279,7 +279,7 @@ impl PickerDelegate for ThreadTargetDelegate {
         &mut self,
         query: String,
         _window: &mut Window,
-        cx: &mut Context<Picker<Self>>,
+        _cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
         let query = query.trim();
         if query.is_empty() {
@@ -292,15 +292,14 @@ impl PickerDelegate for ThreadTargetDelegate {
                 .map(|(index, entry)| StringMatchCandidate::new(index, &entry.title))
                 .collect::<Vec<_>>();
             let smart_case = query.chars().any(|character| character.is_uppercase());
-            self.matches = gpui::block_on(fuzzy::match_strings(
+            self.matches = fuzzy::match_strings_sync(
                 &candidates,
                 query,
                 smart_case,
                 true,
                 100,
                 &Default::default(),
-                cx.background_executor().clone(),
-            ));
+            );
         }
         self.selected_index = 0;
         Task::ready(())
