@@ -62,6 +62,7 @@ use super::subagent_card::{
 use super::*;
 
 mod zzed_thread_view;
+mod zzed_tool_output;
 
 /// How a parent's view names a subagent. An ACP parent's own title for the subagent
 /// describes it in that view, so it wins over the subagent's title for itself.
@@ -762,6 +763,8 @@ pub struct ThreadView {
     thread_feedback: ThreadFeedbackState,
     /// Zzed: the open "Reply to selection" box, if any.
     quote_reply: Option<zzed_thread_view::QuoteReply>,
+    /// Zzed: long tool outputs the user expanded past their preview.
+    zzed_whole_tool_outputs: HashSet<SharedString>,
     pub list_state: ListState,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
@@ -1354,6 +1357,7 @@ impl ThreadView {
             last_token_limit_telemetry: None,
             thread_feedback: Default::default(),
             quote_reply: None,
+            zzed_whole_tool_outputs: HashSet::default(),
             expanded_tool_call_raw_inputs: HashSet::default(),
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
@@ -9830,7 +9834,14 @@ impl ThreadView {
                             window.dispatch_action(NewThread.boxed_clone(), cx);
                             cx.stop_propagation();
                         }))
-                        .child(element),
+                        // Zzed: trim long finished output to a preview.
+                        .child(self.zzed_trim_terminal_output(
+                            element,
+                            terminal,
+                            tool_call,
+                            !command_finished || tool_failed || command_failed,
+                            cx,
+                        )),
                 )
         });
 
@@ -12405,7 +12416,7 @@ impl ThreadView {
                 cx,
             )
             .unwrap_or_else(|| {
-                self.render_markdown(markdown, markdown_style, cx)
+                self.render_markdown(markdown.clone(), markdown_style, cx)
                     .into_any()
             });
 
@@ -12426,7 +12437,8 @@ impl ThreadView {
             })
             .text_xs()
             .text_color(cx.theme().colors().text_muted)
-            .child(output)
+            // Zzed: trim long finished output to a preview.
+            .child(self.zzed_trim_markdown_output(output, &markdown, context_ix, tool_call, cx))
             .into_any_element()
     }
 

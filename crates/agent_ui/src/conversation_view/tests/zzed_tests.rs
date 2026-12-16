@@ -79,3 +79,185 @@ async fn test_screenshot_path_mentioned_by_agent_shows_thumbnail(cx: &mut TestAp
         .expect("a screenshot path in the reply should get a thumbnail");
     assert!(thumbnail.size.width > px(0.) && thumbnail.size.height > px(0.));
 }
+
+/// The toggle row spans the card, with its button at the start.
+fn toggle_button(row: gpui::Bounds<Pixels>) -> gpui::Point<Pixels> {
+    row.origin + gpui::point(px(30.), row.size.height / 2.)
+}
+
+fn numbered_lines(count: usize) -> String {
+    (1..=count)
+        .map(|line| format!("line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn render_text_output_tool_call(
+    line_count: usize,
+    status: acp_v1::ToolCallStatus,
+    cx: &mut TestAppContext,
+) -> &mut VisualTestContext {
+    let connection = StubAgentConnection::new();
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
+        acp_v1::ToolCall::new("read", "Read file")
+            .kind(acp_v1::ToolKind::Read)
+            .status(status)
+            .content(vec![acp_v1::ToolCallContent::Content(
+                acp_v1::Content::new(acp_v1::ContentBlock::Text(acp_v1::TextContent::new(
+                    format!("```\n{}\n```", numbered_lines(line_count)),
+                ))),
+            )]),
+    )]);
+    let (conversation_view, cx) =
+        setup_full_size_conversation_and_send(connection, "Read it", cx).await;
+    conversation_view.update(cx, |view, cx| view.expand_tool_call("read".into(), cx));
+    cx.run_until_parked();
+    cx
+}
+
+#[gpui::test]
+async fn test_long_tool_output_shows_a_preview_until_expanded(cx: &mut TestAppContext) {
+    init_test(cx);
+    let cx = render_text_output_tool_call(40, acp_v1::ToolCallStatus::Completed, cx).await;
+
+    let preview = cx
+        .debug_bounds("zzed-tool-output-body")
+        .expect("long output should be trimmed to a preview");
+    let toggle = cx
+        .debug_bounds("zzed-tool-output-toggle")
+        .expect("a trimmed preview should offer to show it all");
+
+    cx.simulate_click(toggle_button(toggle), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let whole = cx
+        .debug_bounds("zzed-tool-output-body")
+        .expect("the output should stay rendered once expanded");
+    assert!(
+        whole.size.height > preview.size.height * 2.,
+        "expanding should show the whole output: {:?} -> {:?}",
+        preview.size.height,
+        whole.size.height
+    );
+
+    let toggle = cx
+        .debug_bounds("zzed-tool-output-toggle")
+        .expect("expanded output should offer to collapse again");
+    cx.simulate_click(toggle_button(toggle), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let collapsed = cx
+        .debug_bounds("zzed-tool-output-body")
+        .expect("output should be rendered");
+    assert_eq!(collapsed.size.height, preview.size.height);
+}
+
+#[gpui::test]
+async fn test_short_tool_output_is_not_trimmed(cx: &mut TestAppContext) {
+    init_test(cx);
+    let cx = render_text_output_tool_call(5, acp_v1::ToolCallStatus::Completed, cx).await;
+    assert!(cx.debug_bounds("zzed-tool-output-toggle").is_none());
+}
+
+#[gpui::test]
+async fn test_failed_tool_output_is_not_trimmed(cx: &mut TestAppContext) {
+    init_test(cx);
+    let cx = render_text_output_tool_call(40, acp_v1::ToolCallStatus::Failed, cx).await;
+    assert!(cx.debug_bounds("zzed-tool-output-toggle").is_none());
+}
+
+#[gpui::test]
+async fn test_long_terminal_output_is_trimmed_only_when_the_command_succeeded(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    for (exit_code, expect_preview) in [(0, true), (1, false)] {
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let terminal_id = acp_v1::TerminalId::new("provider-terminal");
+        let tool_id = acp_v2::ToolCallId::new("provider-tool");
+        let terminal = cx.new(|cx| {
+            terminal::TerminalBuilder::new_display_only(
+                Default::default(),
+                terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                util::paths::PathStyle::local(),
+            )
+            .subscribe(cx)
+        });
+        thread.update(cx, |thread, cx| {
+            thread.on_terminal_provider_event(
+                acp_thread::TerminalProviderEvent::Created {
+                    terminal_id: terminal_id.clone(),
+                    label: "cat file".into(),
+                    cwd: None,
+                    output_byte_limit: None,
+                    terminal,
+                },
+                cx,
+            );
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new(
+                            acp_v1::ToolCallId::new(tool_id.0.clone()),
+                            "cat file",
+                        )
+                        .kind(acp_v1::ToolKind::Execute)
+                        .status(acp_v1::ToolCallStatus::InProgress)
+                        .content(vec![acp_v1::ToolCallContent::Terminal(
+                            acp_v1::Terminal::new(terminal_id.clone()),
+                        )]),
+                    ),
+                    cx,
+                )
+                .expect("terminal tool call");
+            thread.on_terminal_provider_event(
+                acp_thread::TerminalProviderEvent::Output {
+                    terminal_id: terminal_id.clone(),
+                    data: numbered_lines(40).replace('\n', "\r\n").into_bytes(),
+                },
+                cx,
+            );
+        });
+        let entry_state = thread_view.read_with(cx, |view, _| view.entry_view_state.clone());
+        entry_state.update(cx, |state, cx| {
+            state.expand_tool_call(tool_id.clone());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("zzed-tool-output-toggle").is_none(),
+            "a running command should show all of its output"
+        );
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                        acp_v1::ToolCallId::new(tool_id.0.clone()),
+                        acp_v1::ToolCallUpdateFields::new()
+                            .status(acp_v1::ToolCallStatus::Completed),
+                    )),
+                    cx,
+                )
+                .expect("tool completion");
+            thread.on_terminal_provider_event(
+                acp_thread::TerminalProviderEvent::Exit {
+                    terminal_id: terminal_id.clone(),
+                    status: acp_v1::TerminalExitStatus::new().exit_code(exit_code),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("zzed-tool-output-toggle").is_some(),
+            expect_preview,
+            "exit code {exit_code}"
+        );
+    }
+}
