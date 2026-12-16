@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::zzed_github_viewed::{self, GitHubRepo, LinkedPullRequest};
+use anyhow::Context as _;
 use buffer_diff::BufferDiffSnapshot;
 use editor::Addon;
 use gpui::{AnyElement, MouseButton};
@@ -38,6 +39,25 @@ pub(crate) enum GitHubLink {
     Failed(SharedString),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReviewChapter {
+    pub title: String,
+    pub note: Option<String>,
+    pub files: Vec<RepoPath>,
+}
+
+/// Lines an agent pointed at: shown even when filters would hide the file,
+/// and kept in the diff even when they're outside the changed lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodeFocus {
+    pub path: RepoPath,
+    /// Zero-based rows of the current file, inclusive.
+    pub rows: std::ops::RangeInclusive<u32>,
+    pub note: Option<String>,
+}
+
+pub(crate) enum ZzedCodeFocusHighlight {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ViewedSource {
     Local,
@@ -60,6 +80,9 @@ pub(crate) struct ZzedReview {
     hide_tests: bool,
     chosen: Option<Vec<RepoPath>>,
     chosen_order: bool,
+    chapters: Vec<ReviewChapter>,
+    active_chapter: Option<usize>,
+    focus: Option<CodeFocus>,
     github: GitHubLink,
     github_fetched_at: Option<Instant>,
     github_error: Option<SharedString>,
@@ -68,6 +91,9 @@ pub(crate) struct ZzedReview {
 
 impl ZzedReview {
     pub(crate) fn shows(&self, path: &RepoPath) -> bool {
+        if self.focus.as_ref().is_some_and(|focus| &focus.path == path) {
+            return true;
+        }
         if self.hide_tests && is_test_path(path) {
             return false;
         }
@@ -124,9 +150,18 @@ impl ZzedReview {
     /// The files the view shows, in the order it shows them.
     pub(crate) fn shown_files(&self) -> Vec<RepoPath> {
         match (&self.chosen, self.chosen_order) {
-            (Some(chosen), true) => chosen
+            // A focused file outside the chosen ones keeps its status-group
+            // sort prefix, which comes before every chosen position.
+            (Some(chosen), true) => self
+                .focus
                 .iter()
-                .filter(|path| self.shows(path) && self.contains(path))
+                .map(|focus| &focus.path)
+                .filter(|path| !chosen.contains(path) && self.contains(path))
+                .chain(
+                    chosen
+                        .iter()
+                        .filter(|path| self.shows(path) && self.contains(path)),
+                )
                 .cloned()
                 .collect(),
             _ => self
@@ -141,6 +176,45 @@ impl ZzedReview {
 
     fn contains(&self, path: &RepoPath) -> bool {
         self.files.iter().any(|(file, _)| file == path)
+    }
+
+    pub(crate) fn chapters(&self) -> &[ReviewChapter] {
+        &self.chapters
+    }
+
+    pub(crate) fn active_chapter(&self) -> Option<usize> {
+        self.active_chapter
+    }
+
+    pub(crate) fn focus(&self) -> Option<&CodeFocus> {
+        self.focus.as_ref()
+    }
+
+    /// Adds the focused lines to the file's excerpts, so lines outside the
+    /// changes can be shown too.
+    pub(crate) fn with_focus_range(
+        &self,
+        path: &RepoPath,
+        mut ranges: Vec<std::ops::Range<language::Point>>,
+        buffer: &language::BufferSnapshot,
+    ) -> Vec<std::ops::Range<language::Point>> {
+        let Some(focus) = self.focus.as_ref().filter(|focus| &focus.path == path) else {
+            return ranges;
+        };
+        let max_row = buffer.max_point().row;
+        let start = (*focus.rows.start()).min(max_row);
+        let end = (*focus.rows.end()).min(max_row);
+        ranges
+            .push(language::Point::new(start, 0)..language::Point::new(end, buffer.line_len(end)));
+        ranges.sort_by_key(|range| range.start);
+        let mut merged: Vec<std::ops::Range<language::Point>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        merged
     }
 
     pub(crate) fn hide_tests(&self) -> bool {
@@ -488,9 +562,141 @@ impl DiffMultibuffer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.zzed_review.active_chapter = None;
+        self.set_chosen_files(files, in_order, window, cx);
+    }
+
+    fn set_chosen_files(
+        &mut self,
+        files: Option<Vec<RepoPath>>,
+        in_order: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.zzed_review.chosen_order = in_order && files.is_some();
         self.zzed_review.chosen = files;
+        self.clear_focus(cx);
         self.zzed_refresh(window, cx);
+    }
+
+    /// Replaces the chapters, keeping only files in the diff, and shows
+    /// chapter `show` (zero-based) if given.
+    pub(crate) fn zzed_set_chapters(
+        &mut self,
+        chapters: Vec<ReviewChapter>,
+        show: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.zzed_review.chapters = chapters;
+        self.zzed_review.active_chapter = None;
+        match show.filter(|index| *index < self.zzed_review.chapters.len()) {
+            Some(index) => self.zzed_show_chapter(index, window, cx),
+            None => cx.notify(),
+        }
+    }
+
+    pub(crate) fn zzed_show_chapter(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chapter) = self.zzed_review.chapters.get(index) else {
+            return;
+        };
+        let files = chapter.files.clone();
+        self.zzed_review.active_chapter = Some(index);
+        self.set_chosen_files(Some(files), true, window, cx);
+    }
+
+    /// Points at `rows` of `path`; call [`Self::zzed_focus_code`] once the
+    /// refresh this starts has finished.
+    pub(crate) fn zzed_reveal_code(
+        &mut self,
+        path: RepoPath,
+        rows: std::ops::RangeInclusive<u32>,
+        note: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.zzed_review.focus = Some(CodeFocus { path, rows, note });
+        self.zzed_refresh(window, cx);
+    }
+
+    /// Scrolls to the focused lines and highlights them.
+    pub(crate) fn zzed_focus_code(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let focus = self
+            .zzed_review
+            .focus
+            .clone()
+            .context("Nothing to point at")?;
+        let buffer_id = self
+            .buffer_for_path(&focus.path)
+            .context("The file isn't in the diff")?;
+        let buffer = self
+            .multibuffer
+            .read(cx)
+            .buffer(buffer_id)
+            .context("The file isn't in the diff")?
+            .read(cx)
+            .snapshot();
+        let max_row = buffer.max_point().row;
+        let start_row = (*focus.rows.start()).min(max_row);
+        let end_row = (*focus.rows.end()).min(max_row);
+        let start = buffer.anchor_before(language::Point::new(start_row, 0));
+        let end = buffer.anchor_after(language::Point::new(end_row, buffer.line_len(end_row)));
+        let snapshot = self.multibuffer.read(cx).snapshot(cx);
+        let (Some(start), Some(end)) = (
+            snapshot.anchor_in_excerpt(start),
+            snapshot.anchor_in_excerpt(end),
+        ) else {
+            anyhow::bail!("Those lines aren't shown in the diff yet");
+        };
+        self.editor.update(cx, |editor, cx| {
+            editor.rhs_editor().update(cx, |editor, cx| {
+                if editor.is_buffer_folded(buffer_id, cx) {
+                    editor.unfold_buffer(buffer_id, cx);
+                }
+                editor.clear_row_highlights::<ZzedCodeFocusHighlight>();
+                editor.highlight_rows::<ZzedCodeFocusHighlight>(
+                    start..end,
+                    |cx| cx.theme().colors().editor_highlighted_line_background,
+                    Default::default(),
+                    cx,
+                );
+                editor.change_selections(
+                    SelectionEffects::scroll(Autoscroll::center()),
+                    window,
+                    cx,
+                    |selections| selections.select_ranges([start..start]),
+                );
+            });
+        });
+        Ok(())
+    }
+
+    pub(crate) fn zzed_clear_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clear_focus(cx) {
+            self.zzed_refresh(window, cx);
+        }
+    }
+
+    fn clear_focus(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.zzed_review.focus.take().is_none() {
+            return false;
+        }
+        self.editor.update(cx, |editor, cx| {
+            editor.rhs_editor().update(cx, |editor, cx| {
+                editor.clear_row_highlights::<ZzedCodeFocusHighlight>();
+                cx.notify();
+            });
+        });
+        true
     }
 
     pub(crate) fn zzed_toggle_file(

@@ -14,14 +14,14 @@ use picker::{Picker, PickerDelegate};
 use serde::Serialize;
 use settings::GitDiffBaseSetting;
 use ui::{
-    Checkbox, Divider, HighlightedLabel, ListItem, ListItemSpacing, PopoverMenu, Tooltip,
-    prelude::*,
+    Checkbox, ContextMenu, Divider, HighlightedLabel, IconPosition, ListItem, ListItemSpacing,
+    PopoverMenu, Tooltip, prelude::*,
 };
 use util::ResultExt as _;
 use workspace::{ItemHandle, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace};
 
 use crate::branch_diff::BranchDiff;
-use crate::diff_multibuffer::{DiffMultibuffer, GitHubLink, is_test_path};
+use crate::diff_multibuffer::{DiffMultibuffer, GitHubLink, ReviewChapter, is_test_path};
 use crate::project_diff::ProjectDiff;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +61,36 @@ pub struct ZzedReviewSnapshot {
     pub files: Vec<ZzedReviewFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<ZzedReviewChapter>,
+    /// One-based, like the chapter numbers the user sees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_chapter: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pointing_at: Option<ZzedReviewCodeFocus>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ZzedReviewChapter {
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub files: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct ZzedReviewCodeFocus {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// How an agent names a chapter: its one-based number or its title.
+pub enum ZzedChapterRef {
+    Number(usize),
+    Title(String),
 }
 
 fn status_name(status: FileStatus) -> &'static str {
@@ -188,6 +218,26 @@ pub fn zzed_review_snapshot(
             GitHubLink::Linked(pull_request) => Some(pull_request.url.clone()),
             _ => None,
         },
+        chapters: review
+            .chapters()
+            .iter()
+            .map(|chapter| ZzedReviewChapter {
+                title: chapter.title.clone(),
+                note: chapter.note.clone(),
+                files: chapter
+                    .files
+                    .iter()
+                    .map(|path| path.as_unix_str().to_string())
+                    .collect(),
+            })
+            .collect(),
+        active_chapter: review.active_chapter().map(|index| index + 1),
+        pointing_at: review.focus().map(|focus| ZzedReviewCodeFocus {
+            path: focus.path.as_unix_str().to_string(),
+            start_line: focus.rows.start() + 1,
+            end_line: focus.rows.end() + 1,
+            note: focus.note.clone(),
+        }),
     })
 }
 
@@ -205,35 +255,10 @@ pub fn zzed_apply_review(
     let Some((_, diff)) = review_diff(workspace.read(cx), kind, cx) else {
         bail!("No diff is open");
     };
-    let work_directory = diff
-        .read(cx)
-        .repo(cx)
-        .map(|repo| repo.read(cx).work_directory_abs_path.clone());
     let mut unknown = Vec::new();
     let chosen = files.map(|files| {
-        let review = diff.read(cx).zzed_review();
-        let mut chosen = Vec::new();
-        for file in files {
-            let relative = work_directory
-                .as_ref()
-                .and_then(|directory| {
-                    std::path::Path::new(&file)
-                        .strip_prefix(directory.as_ref())
-                        .ok()
-                        .map(|path| path.to_string_lossy().into_owned())
-                })
-                .unwrap_or_else(|| file.trim_start_matches("./").to_string());
-            match RepoPath::new(&relative).ok().filter(|path| {
-                review
-                    .files()
-                    .iter()
-                    .any(|(candidate, _)| candidate == path)
-            }) {
-                Some(path) if !chosen.contains(&path) => chosen.push(path),
-                Some(_) => {}
-                None => unknown.push(file),
-            }
-        }
+        let (chosen, missing) = resolve_paths(&diff, files, cx);
+        unknown = missing;
         chosen
     });
     diff.update(cx, |diff, cx| {
@@ -243,6 +268,175 @@ pub fn zzed_apply_review(
         diff.zzed_set_files(chosen, true, window, cx);
     });
     Ok(unknown)
+}
+
+fn open_diff(
+    workspace: &Entity<Workspace>,
+    kind: Option<ZzedReviewDiffKind>,
+    cx: &App,
+) -> Result<Entity<DiffMultibuffer>> {
+    match review_diff(workspace.read(cx), kind, cx) {
+        Some((_, diff)) => Ok(diff),
+        None => bail!("No diff is open"),
+    }
+}
+
+/// Resolves repository-relative or absolute paths to the diff's files, in
+/// order and without duplicates, with the ones not in the diff apart.
+fn resolve_paths(
+    diff: &Entity<DiffMultibuffer>,
+    files: Vec<String>,
+    cx: &App,
+) -> (Vec<RepoPath>, Vec<String>) {
+    let diff = diff.read(cx);
+    let work_directory = diff
+        .repo(cx)
+        .map(|repo| repo.read(cx).work_directory_abs_path.clone());
+    let review = diff.zzed_review();
+    let mut found = Vec::new();
+    let mut unknown = Vec::new();
+    for file in files {
+        let relative = work_directory
+            .as_ref()
+            .and_then(|directory| {
+                std::path::Path::new(&file)
+                    .strip_prefix(directory.as_ref())
+                    .ok()
+                    .map(|path| path.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| file.trim_start_matches("./").to_string());
+        match RepoPath::new(&relative).ok().filter(|path| {
+            review
+                .files()
+                .iter()
+                .any(|(candidate, _)| candidate == path)
+        }) {
+            Some(path) if !found.contains(&path) => found.push(path),
+            Some(_) => {}
+            None => unknown.push(file),
+        }
+    }
+    (found, unknown)
+}
+
+/// Replaces the review's chapters and shows chapter `show` (one-based).
+/// Returns the paths that aren't in the diff.
+pub fn zzed_set_review_chapters(
+    workspace: &Entity<Workspace>,
+    kind: Option<ZzedReviewDiffKind>,
+    chapters: Vec<ZzedReviewChapter>,
+    show: Option<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<Vec<String>> {
+    let diff = open_diff(workspace, kind, cx)?;
+    let mut unknown = Vec::new();
+    let chapters = chapters
+        .into_iter()
+        .map(|chapter| {
+            let (files, missing) = resolve_paths(&diff, chapter.files, cx);
+            unknown.extend(missing);
+            ReviewChapter {
+                title: chapter.title,
+                note: chapter.note.filter(|note| !note.trim().is_empty()),
+                files,
+            }
+        })
+        .collect::<Vec<_>>();
+    if chapters.iter().all(|chapter| chapter.files.is_empty()) {
+        bail!("None of the chapters' files are in the diff: {unknown:?}");
+    }
+    let show = show.unwrap_or(1).checked_sub(1);
+    diff.update(cx, |diff, cx| {
+        diff.zzed_review_set_hide_tests_quietly(false);
+        diff.zzed_set_chapters(chapters, show, window, cx);
+    });
+    Ok(unknown)
+}
+
+pub fn zzed_show_review_chapter(
+    workspace: &Entity<Workspace>,
+    kind: Option<ZzedReviewDiffKind>,
+    chapter: ZzedChapterRef,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    let diff = open_diff(workspace, kind, cx)?;
+    let chapters = diff.read(cx).zzed_review().chapters();
+    if chapters.is_empty() {
+        bail!("The review has no chapters yet: set them with set_review_chapters");
+    }
+    let index = match &chapter {
+        ZzedChapterRef::Number(number) => number
+            .checked_sub(1)
+            .filter(|index| *index < chapters.len()),
+        ZzedChapterRef::Title(title) => chapters
+            .iter()
+            .position(|chapter| chapter.title.eq_ignore_ascii_case(title.trim())),
+    };
+    let Some(index) = index else {
+        let titles = chapters
+            .iter()
+            .enumerate()
+            .map(|(index, chapter)| format!("{}. {}", index + 1, chapter.title))
+            .collect::<Vec<_>>();
+        bail!("No such chapter. The chapters are: {}", titles.join(", "));
+    };
+    diff.update(cx, |diff, cx| diff.zzed_show_chapter(index, window, cx));
+    Ok(())
+}
+
+/// Starts pointing at lines `start_line..=end_line` (one-based, in the file as
+/// it is now) of `path`; call [`zzed_focus_review_code`] once the diff has
+/// reloaded.
+pub fn zzed_point_at_code(
+    workspace: &Entity<Workspace>,
+    kind: Option<ZzedReviewDiffKind>,
+    path: String,
+    start_line: u32,
+    end_line: Option<u32>,
+    note: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    let diff = open_diff(workspace, kind, cx)?;
+    let (found, _) = resolve_paths(&diff, vec![path.clone()], cx);
+    let Some(path) = found.into_iter().next() else {
+        bail!("{path} isn't one of the diff's changed files");
+    };
+    let start_line = start_line.max(1);
+    let end_line = end_line.unwrap_or(start_line).max(start_line);
+    diff.update(cx, |diff, cx| {
+        diff.zzed_reveal_code(
+            path,
+            start_line - 1..=end_line - 1,
+            note.filter(|note| !note.trim().is_empty()),
+            window,
+            cx,
+        )
+    });
+    Ok(())
+}
+
+pub fn zzed_focus_review_code(
+    workspace: &Entity<Workspace>,
+    kind: Option<ZzedReviewDiffKind>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    let diff = open_diff(workspace, kind, cx)?;
+    diff.update(cx, |diff, cx| diff.zzed_focus_code(window, cx))
+}
+
+pub fn zzed_clear_review_code(
+    workspace: &Entity<Workspace>,
+    kind: Option<ZzedReviewDiffKind>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    let diff = open_diff(workspace, kind, cx)?;
+    diff.update(cx, |diff, cx| diff.zzed_clear_focus(window, cx));
+    Ok(())
 }
 
 pub struct ZzedReviewToolbar {
@@ -305,7 +499,7 @@ impl Render for ZzedReviewToolbar {
             format!("{shown} of {total} files")
         };
 
-        h_flex()
+        let top_row = h_flex()
             .w_full()
             .gap_2()
             .flex_wrap()
@@ -390,9 +584,162 @@ impl Render for ZzedReviewToolbar {
                         .truncate(),
                 )
             })
-            .child(render_github_link(github, diff.downgrade()))
+            .child(render_github_link(github, diff.downgrade()));
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(top_row)
+            .children(render_story_row(&diff, cx))
             .into_any_element()
     }
+}
+
+/// The agent's chapters and the code it's pointing at, when there are any.
+fn render_story_row(diff: &Entity<DiffMultibuffer>, cx: &App) -> Option<AnyElement> {
+    let review = diff.read(cx).zzed_review();
+    let chapters = review.chapters().to_vec();
+    let active = review.active_chapter();
+    let focus = review.focus().cloned();
+    if chapters.is_empty() && focus.is_none() {
+        return None;
+    }
+    let weak_diff = diff.downgrade();
+    let mut row = h_flex().w_full().gap_2();
+
+    if !chapters.is_empty() {
+        let count = chapters.len();
+        let active_chapter = active.and_then(|index| chapters.get(index));
+        let label = match (active, active_chapter) {
+            (Some(index), Some(chapter)) => format!("{}/{count}: {}", index + 1, chapter.title),
+            _ => format!("{count} chapters"),
+        };
+        let previous = active.and_then(|index| index.checked_sub(1));
+        let next = match active {
+            Some(index) => Some(index + 1).filter(|next| *next < count),
+            None => Some(0),
+        };
+        let show_chapter = |index: Option<usize>| {
+            let weak_diff = weak_diff.clone();
+            move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                if let Some(index) = index {
+                    weak_diff
+                        .update(cx, |diff, cx| diff.zzed_show_chapter(index, window, cx))
+                        .log_err();
+                }
+            }
+        };
+        row = row
+            .child(
+                IconButton::new("zzed-review-previous-chapter", IconName::ChevronLeft)
+                    .icon_size(IconSize::Small)
+                    .disabled(previous.is_none())
+                    .tooltip(Tooltip::text("Previous chapter"))
+                    .on_click(show_chapter(previous)),
+            )
+            .child({
+                let weak_diff = weak_diff.clone();
+                let chapters = chapters.clone();
+                PopoverMenu::new("zzed-review-chapters")
+                    .trigger(
+                        Button::new("zzed-review-chapters-trigger", label)
+                            .label_size(LabelSize::Small)
+                            .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+                    )
+                    .menu(move |window, cx| {
+                        let weak_diff = weak_diff.clone();
+                        let chapters = chapters.clone();
+                        Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                            for (index, chapter) in chapters.iter().enumerate() {
+                                let weak_diff = weak_diff.clone();
+                                menu = menu.toggleable_entry(
+                                    format!("{}. {}", index + 1, chapter.title),
+                                    active == Some(index),
+                                    IconPosition::Start,
+                                    None,
+                                    move |window, cx| {
+                                        weak_diff
+                                            .update(cx, |diff, cx| {
+                                                diff.zzed_show_chapter(index, window, cx)
+                                            })
+                                            .log_err();
+                                    },
+                                );
+                            }
+                            menu
+                        }))
+                    })
+            })
+            .child(
+                IconButton::new("zzed-review-next-chapter", IconName::ChevronRight)
+                    .icon_size(IconSize::Small)
+                    .disabled(next.is_none())
+                    .tooltip(Tooltip::text("Next chapter"))
+                    .on_click(show_chapter(next)),
+            )
+            .when_some(
+                active_chapter.and_then(|chapter| chapter.note.clone()),
+                |row, note| row.child(render_note("zzed-review-chapter-note", note)),
+            );
+    }
+
+    if let Some(focus) = focus {
+        let lines = if focus.rows.start() == focus.rows.end() {
+            format!("{}:{}", focus.path.as_unix_str(), focus.rows.start() + 1)
+        } else {
+            format!(
+                "{}:{}–{}",
+                focus.path.as_unix_str(),
+                focus.rows.start() + 1,
+                focus.rows.end() + 1
+            )
+        };
+        row = row
+            .when(!chapters.is_empty(), |row| row.child(Divider::vertical()))
+            .child(
+                Button::new("zzed-review-focus", lines)
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(IconName::ArrowRight).size(IconSize::XSmall))
+                    .tooltip(Tooltip::text("Scroll back to these lines"))
+                    .on_click({
+                        let weak_diff = weak_diff.clone();
+                        move |_, window, cx| {
+                            weak_diff
+                                .update(cx, |diff, cx| diff.zzed_focus_code(window, cx).log_err())
+                                .log_err();
+                        }
+                    }),
+            )
+            .when_some(focus.note, |row, note| {
+                row.child(render_note("zzed-review-focus-note", note))
+            })
+            .child(
+                IconButton::new("zzed-review-clear-focus", IconName::Close)
+                    .icon_size(IconSize::XSmall)
+                    .tooltip(Tooltip::text("Stop pointing at these lines"))
+                    .on_click(move |_, window, cx| {
+                        weak_diff
+                            .update(cx, |diff, cx| diff.zzed_clear_focus(window, cx))
+                            .log_err();
+                    }),
+            );
+    }
+    Some(row.into_any_element())
+}
+
+fn render_note(id: &'static str, note: String) -> AnyElement {
+    div()
+        .id(id)
+        .min_w_0()
+        .flex_shrink_1()
+        .overflow_hidden()
+        .tooltip(Tooltip::text(note.clone()))
+        .child(
+            Label::new(note)
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .truncate(),
+        )
+        .into_any_element()
 }
 
 fn render_github_link(github: GitHubLink, diff: WeakEntity<DiffMultibuffer>) -> AnyElement {
@@ -782,5 +1129,161 @@ mod tests {
             .await;
         cx.run_until_parked();
         assert!(is_viewed(&workspace, "src/api.rs", cx));
+    }
+
+    #[gpui::test]
+    async fn test_review_chapters_and_pointing_at_code(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let old_api = (1..=40)
+            .map(|line| format!("api line {line}\n"))
+            .collect::<String>();
+        let new_api = old_api.replace("api line 2\n", "api line 2 changed\n");
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "src": {
+                    "api.rs": new_api,
+                    "model.rs": "new model\n",
+                    "ui.rs": "new ui\n",
+                },
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("src/api.rs", old_api),
+                ("src/model.rs", "old model\n".into()),
+                ("src/ui.rs", "old ui\n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            zzed_open_review(
+                &workspace,
+                Some(ZzedReviewDiffKind::Uncommitted),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        let chapter = |title: &str, files: &[&str]| ZzedReviewChapter {
+            title: title.into(),
+            note: Some(format!("Why {title} matters")),
+            files: files.iter().map(|file| file.to_string()).collect(),
+        };
+        let unknown = cx
+            .update(|window, cx| {
+                zzed_set_review_chapters(
+                    &workspace,
+                    None,
+                    vec![
+                        chapter("Model", &["src/model.rs"]),
+                        chapter("Screens", &["src/ui.rs", "src/model.rs", "src/gone.rs"]),
+                    ],
+                    None,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(unknown, vec!["src/gone.rs".to_string()]);
+        let snapshot = cx
+            .update(|_, cx| zzed_review_snapshot(&workspace, None, cx))
+            .unwrap();
+        assert_eq!(snapshot.active_chapter, Some(1));
+        assert_eq!(snapshot.shown, vec!["src/model.rs"]);
+
+        cx.update(|window, cx| {
+            zzed_show_review_chapter(
+                &workspace,
+                None,
+                ZzedChapterRef::Title("screens".into()),
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown(&workspace, cx), vec!["src/ui.rs", "src/model.rs"]);
+        assert_eq!(
+            excerpt_files(&workspace, cx),
+            vec!["src/ui.rs", "src/model.rs"]
+        );
+        assert!(
+            cx.update(|window, cx| {
+                zzed_show_review_chapter(&workspace, None, ZzedChapterRef::Number(3), window, cx)
+            })
+            .is_err()
+        );
+
+        // Pointing at lines outside the changes in a file the chapter hides.
+        cx.update(|window, cx| {
+            zzed_point_at_code(
+                &workspace,
+                None,
+                "src/api.rs".into(),
+                30,
+                Some(31),
+                Some("This loop".into()),
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| zzed_focus_review_code(&workspace, None, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            excerpt_files(&workspace, cx),
+            vec!["src/api.rs", "src/ui.rs", "src/model.rs"]
+        );
+        assert_eq!(
+            shown(&workspace, cx),
+            vec!["src/api.rs", "src/ui.rs", "src/model.rs"]
+        );
+        let diff = workspace.update(cx, |workspace, cx| {
+            review_diff(workspace, None, cx).unwrap().1
+        });
+        let (text, highlighted) = diff.update(cx, |diff, cx| {
+            let editor = diff.editor().read(cx).rhs_editor().read(cx);
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let highlighted = editor
+                .highlighted_rows::<crate::diff_multibuffer::ZzedCodeFocusHighlight>(cx)
+                .map(|(range, _)| snapshot.text_for_range(range).collect::<String>())
+                .collect::<Vec<_>>();
+            (snapshot.text(), highlighted)
+        });
+        assert!(text.contains("api line 30\napi line 31"), "{text}");
+        assert_eq!(highlighted, vec!["api line 30\napi line 31".to_string()]);
+        let snapshot = cx
+            .update(|_, cx| zzed_review_snapshot(&workspace, None, cx))
+            .unwrap();
+        let focus = snapshot.pointing_at.unwrap();
+        assert_eq!((focus.start_line, focus.end_line), (30, 31));
+
+        // Moving to another chapter stops pointing.
+        cx.update(|window, cx| {
+            zzed_show_review_chapter(&workspace, None, ZzedChapterRef::Number(1), window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown(&workspace, cx), vec!["src/model.rs"]);
+        assert!(
+            cx.update(|_, cx| zzed_review_snapshot(&workspace, None, cx))
+                .unwrap()
+                .pointing_at
+                .is_none()
+        );
     }
 }

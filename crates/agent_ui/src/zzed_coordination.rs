@@ -94,6 +94,9 @@ pub(super) fn init(cx: &mut App) {
         server.add_tool(ConfigureChatTool);
         server.add_tool(zzed_review_tools::ListReviewFilesTool(state.clone()));
         server.add_tool(zzed_review_tools::ShowReviewFilesTool(state.clone()));
+        server.add_tool(zzed_review_tools::SetReviewChaptersTool(state.clone()));
+        server.add_tool(zzed_review_tools::ShowReviewChapterTool(state.clone()));
+        server.add_tool(zzed_review_tools::ShowReviewCodeTool(state.clone()));
         let socket_path = server.socket_path().to_path_buf();
         let host = SessionServer {
             socket_path,

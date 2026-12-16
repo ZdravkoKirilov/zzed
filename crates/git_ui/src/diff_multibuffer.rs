@@ -39,7 +39,9 @@ use ztracing::instrument;
 
 // Zzed: viewed checkboxes, test and file filters, chosen file order.
 mod zzed_review;
-pub(crate) use zzed_review::{GitHubLink, is_test_path};
+#[cfg(test)]
+pub(crate) use zzed_review::ZzedCodeFocusHighlight;
+pub(crate) use zzed_review::{GitHubLink, ReviewChapter, is_test_path};
 
 /// Loading every changed file at once makes the first one land no sooner than the
 /// last, leaving a large diff on a spinner. Throughput flattens past this point.
@@ -491,6 +493,7 @@ impl DiffMultibuffer {
             })
         });
         let zzed_fold = self.zzed_review_track_buffer(&repo_path, &display_buffer, &diff, cx); // Zzed
+        let repo_path_for_zzed = repo_path.clone(); // Zzed
         self.buffer_subscriptions.insert(
             repo_path,
             BufferSubscriptions {
@@ -525,6 +528,10 @@ impl DiffMultibuffer {
             conflict_ranges.unwrap_or_else(|| diff_hunk_ranges.collect())
         };
 
+        // Zzed: lines an agent points at stay visible outside the changes.
+        let excerpt_ranges =
+            self.zzed_review
+                .with_focus_range(&repo_path_for_zzed, excerpt_ranges, &snapshot);
         let buffer_id = snapshot.text.remote_id();
         let mut needs_fold = false;
 

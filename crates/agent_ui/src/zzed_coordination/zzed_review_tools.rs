@@ -2,7 +2,9 @@
 //! the files behind one concept, in the order that tells its story.
 
 use git_ui::zzed_review_view::{
-    ZzedReviewDiffKind, zzed_apply_review, zzed_open_review, zzed_review_snapshot,
+    ZzedChapterRef, ZzedReviewChapter, ZzedReviewDiffKind, zzed_apply_review,
+    zzed_clear_review_code, zzed_focus_review_code, zzed_open_review, zzed_point_at_code,
+    zzed_review_snapshot, zzed_set_review_chapters, zzed_show_review_chapter,
 };
 
 use super::*;
@@ -127,5 +129,197 @@ impl McpServerTool for ShowReviewFilesTool {
             review,
             not_in_diff,
         })
+    }
+}
+
+async fn reviewed(
+    workspace: &Entity<Workspace>,
+    kind: Option<ZzedReviewDiffKind>,
+    not_in_diff: Vec<String>,
+    cx: &mut AsyncApp,
+) -> Result<ToolResponse<()>> {
+    let review = wait_until(REVIEW_LOAD_TIMEOUT, cx, |cx| {
+        zzed_review_snapshot(workspace, kind, cx)
+    })
+    .await
+    .context("The diff didn't finish reloading")?;
+    json_response(&ShownReview {
+        review,
+        not_in_diff,
+    })
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct ChapterInput {
+    /// A short title, such as "Data model".
+    title: String,
+    /// One or two sentences on what this chapter shows and why it matters.
+    #[serde(default)]
+    note: Option<String>,
+    /// The chapter's files, in the order to read them.
+    files: Vec<String>,
+}
+
+/// Splits the user's diff review into chapters that tell the story of a change, such as "1. Data model", "2. API", "3. UI", each with its files in reading order and a short note. The user steps through them from the diff's review bar, and you can move them along with `show_review_chapter` as the conversation goes. Replaces any earlier chapters and shows chapter `show` (one-based, default 1). Paths are repository-relative (absolute paths inside the repository work too); paths that aren't in the diff are returned in `not_in_diff`. `diff` is "uncommitted" or "branch", as in `list_review_files`.
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct SetReviewChaptersInput {
+    chapters: Vec<ChapterInput>,
+    #[serde(default)]
+    show: Option<usize>,
+    #[serde(default)]
+    diff: Option<String>,
+    #[serde(default)]
+    #[schemars(skip)]
+    zzed_caller: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct SetReviewChaptersTool(pub(super) Rc<State>);
+
+impl McpServerTool for SetReviewChaptersTool {
+    type Input = SetReviewChaptersInput;
+    type Output = ();
+    const NAME: &'static str = "set_review_chapters";
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            idempotent_hint: Some(true),
+            ..annotations(false)
+        }
+    }
+
+    async fn run(&self, input: Self::Input, cx: &mut AsyncApp) -> Result<ToolResponse<()>> {
+        let caller = self.0.caller_session(input.zzed_caller.as_deref());
+        let kind = parse_diff_kind(input.diff.as_deref())?;
+        if input.chapters.is_empty() {
+            bail!("Pass at least one chapter");
+        }
+        let chapters = input
+            .chapters
+            .into_iter()
+            .map(|chapter| ZzedReviewChapter {
+                title: chapter.title,
+                note: chapter.note,
+                files: chapter.files,
+            })
+            .collect();
+        let (workspace, window) = open_review(caller, kind, cx).await?;
+        let not_in_diff = window.update(cx, |_, window, cx| {
+            zzed_set_review_chapters(&workspace, kind, chapters, input.show, window, cx)
+        })??;
+        reviewed(&workspace, kind, not_in_diff, cx).await
+    }
+}
+
+/// Moves the user's diff review to one of the chapters set with `set_review_chapters`, by its one-based `number` or its `title`.
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct ShowReviewChapterInput {
+    #[serde(default)]
+    number: Option<usize>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    diff: Option<String>,
+    #[serde(default)]
+    #[schemars(skip)]
+    zzed_caller: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct ShowReviewChapterTool(pub(super) Rc<State>);
+
+impl McpServerTool for ShowReviewChapterTool {
+    type Input = ShowReviewChapterInput;
+    type Output = ();
+    const NAME: &'static str = "show_review_chapter";
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            idempotent_hint: Some(true),
+            ..annotations(false)
+        }
+    }
+
+    async fn run(&self, input: Self::Input, cx: &mut AsyncApp) -> Result<ToolResponse<()>> {
+        let caller = self.0.caller_session(input.zzed_caller.as_deref());
+        let kind = parse_diff_kind(input.diff.as_deref())?;
+        let chapter = match (input.number, input.title) {
+            (Some(number), _) => ZzedChapterRef::Number(number),
+            (None, Some(title)) => ZzedChapterRef::Title(title),
+            (None, None) => bail!("Pass the chapter's number or title"),
+        };
+        let (workspace, window) = open_review(caller, kind, cx).await?;
+        window.update(cx, |_, window, cx| {
+            zzed_show_review_chapter(&workspace, kind, chapter, window, cx)
+        })??;
+        reviewed(&workspace, kind, Vec::new(), cx).await
+    }
+}
+
+/// Points the user at specific lines in their diff view: scrolls there and highlights them, with an optional short note shown in the review bar. Use it for "this check here" moments. `start_line` and `end_line` are one-based lines of the file as it is now (end defaults to start), and may be outside the changed lines: they're added to the diff. The file is shown even if the current filters hide it. Omit `path` to stop pointing. Choosing files or chapters also stops pointing. `diff` is "uncommitted" or "branch", as in `list_review_files`.
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct ShowReviewCodeInput {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    start_line: Option<u32>,
+    #[serde(default)]
+    end_line: Option<u32>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    diff: Option<String>,
+    #[serde(default)]
+    #[schemars(skip)]
+    zzed_caller: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct ShowReviewCodeTool(pub(super) Rc<State>);
+
+impl McpServerTool for ShowReviewCodeTool {
+    type Input = ShowReviewCodeInput;
+    type Output = ();
+    const NAME: &'static str = "show_review_code";
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            idempotent_hint: Some(true),
+            ..annotations(false)
+        }
+    }
+
+    async fn run(&self, input: Self::Input, cx: &mut AsyncApp) -> Result<ToolResponse<()>> {
+        let caller = self.0.caller_session(input.zzed_caller.as_deref());
+        let kind = parse_diff_kind(input.diff.as_deref())?;
+        let (workspace, window) = open_review(caller, kind, cx).await?;
+        let Some(path) = input.path else {
+            window.update(cx, |_, window, cx| {
+                zzed_clear_review_code(&workspace, kind, window, cx)
+            })??;
+            return reviewed(&workspace, kind, Vec::new(), cx).await;
+        };
+        let start_line = input.start_line.context("Pass start_line with path")?;
+        window.update(cx, |_, window, cx| {
+            zzed_point_at_code(
+                &workspace,
+                kind,
+                path,
+                start_line,
+                input.end_line,
+                input.note,
+                window,
+                cx,
+            )
+        })??;
+        wait_until(REVIEW_LOAD_TIMEOUT, cx, |cx| {
+            zzed_review_snapshot(&workspace, kind, cx)
+        })
+        .await
+        .context("The diff didn't finish reloading")?;
+        window.update(cx, |_, window, cx| {
+            zzed_focus_review_code(&workspace, kind, window, cx)
+        })??;
+        reviewed(&workspace, kind, Vec::new(), cx).await
     }
 }
