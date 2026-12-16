@@ -924,6 +924,11 @@ impl BufferStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Buffer>>> {
         if let Some(buffer) = self.get_by_path(&project_path) {
+            self.worktree_store
+                .update(cx, |store, cx| {
+                    store.zzed_refresh_if_not_on_disk(&buffer, cx)
+                })
+                .detach_and_log_err(cx);
             return Task::ready(Ok(buffer));
         }
 

@@ -1338,11 +1338,14 @@ impl GitStore {
                             .update(cx, |repository, cx| repository.scan(updates_tx.clone(), cx))
                     })
                     .collect::<Vec<_>>();
+                let rescan_worktrees = self
+                    .worktree_store
+                    .update(cx, |store, cx| store.zzed_rescan_worktrees(cx));
                 cx.background_spawn(async move {
                     for scan in scans {
                         scan.await.context("git scan was canceled")??;
                     }
-                    Ok(())
+                    rescan_worktrees.await
                 })
             }
             GitStoreState::Remote {

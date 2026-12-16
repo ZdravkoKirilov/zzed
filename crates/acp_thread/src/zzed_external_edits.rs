@@ -224,16 +224,26 @@ impl AcpThread {
         buffer: Entity<Buffer>,
         cx: &mut Context<Self>,
     ) {
-        // Pick up the agent's final write now, rather than waiting for the file
-        // watcher. Skip it if the user has unsaved changes, so we never drop them.
-        // `Buffer::reload` only reads local files; the project also reloads a remote
-        // (SSH, WSL) buffer from the remote server's disk.
-        let reload = (!buffer.read(cx).is_dirty()).then(|| {
-            self.project.update(cx, |project, cx| {
-                project.reload_buffers(HashSet::from_iter([buffer.clone()]), true, cx)
+        // A watcher can miss the agent creating the file (inotify over SSH does), which
+        // leaves the buffer looking unsaved and the worktree without the file. Rescan it.
+        let refresh = self.project.update(cx, |project, cx| {
+            project.worktree_store().update(cx, |store, cx| {
+                store.zzed_refresh_if_not_on_disk(&buffer, cx)
             })
         });
+        let project = self.project.clone();
         cx.spawn(async move |this, cx| {
+            if let Err(error) = refresh.await {
+                log::warn!("zzed: couldn't rescan {path:?} after an agent edit: {error:#}");
+            }
+            // Pick up the agent's final write now, rather than waiting for the file
+            // watcher. Skip it if the user has unsaved changes, so we never drop them.
+            // `Buffer::reload` only reads local files; the project also reloads a remote
+            // (SSH, WSL) buffer from the remote server's disk.
+            let reload = project.update(cx, |project, cx| {
+                (!buffer.read(cx).is_dirty())
+                    .then(|| project.reload_buffers(HashSet::from_iter([buffer.clone()]), true, cx))
+            });
             if let Some(reload) = reload
                 && let Err(error) = reload.await
             {

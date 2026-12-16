@@ -6,6 +6,8 @@ mod tcp;
 
 #[cfg(test)]
 mod remote_editing_tests;
+#[cfg(test)]
+mod zzed_remote_buffer_tests;
 
 #[cfg(unix)]
 pub use exec::{ExecuteCommandError, StagedCommands, capture_inherited_signals};

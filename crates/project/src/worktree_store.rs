@@ -38,6 +38,8 @@ use worktree::{
 
 use crate::{ProjectPath, trusted_worktrees::TrustedWorktrees};
 
+mod zzed_refresh;
+
 /// The current paths for a project's worktrees. Each folder path has a corresponding
 /// main worktree path at the same position. The two lists are always the
 /// same length and are modified together via `add_path` / `remove_main_path`.
@@ -314,6 +316,7 @@ impl WorktreeStore {
         client.add_entity_request_handler(Self::handle_restore_project_entry);
         client.add_entity_request_handler(Self::handle_expand_project_entry);
         client.add_entity_request_handler(Self::handle_expand_all_for_project_entry);
+        client.add_entity_request_handler(Self::handle_zzed_refresh_paths);
     }
 
     pub fn init_remote(client: &AnyProtoClient) {

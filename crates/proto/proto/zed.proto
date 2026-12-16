@@ -537,6 +537,7 @@ message Envelope {
     RefreshGitRepositories refresh_git_repositories = 10000;
     LoadGitFileBytes load_git_file_bytes = 10001;
     LoadGitFileBytesResponse load_git_file_bytes_response = 10002;
+    ZzedRefreshPaths zzed_refresh_paths = 10003;
   }
 
   reserved 87 to 88;

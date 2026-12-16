@@ -139,6 +139,14 @@ message RestoreProjectEntry {
   uint64 trash_id = 3;
 }
 
+// Zzed: asks the host to rescan these paths now, for changes its file watcher missed.
+// An empty path rescans the whole worktree.
+message ZzedRefreshPaths {
+  uint64 project_id = 1;
+  uint64 worktree_id = 2;
+  repeated string paths = 3;
+}
+
 message ExpandProjectEntry {
   uint64 project_id = 1;
   uint64 entry_id = 2;
