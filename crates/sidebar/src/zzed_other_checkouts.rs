@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use util::paths::PathExt;
+
 use agent_client_protocol::v2::schema as acp;
 use collections::{HashMap, HashSet};
 use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
@@ -78,12 +80,56 @@ fn raise(
     *entry = (*entry).max(level);
 }
 
-fn attention_dot(attention: WorktreeAttention, index: usize, cx: &App) -> AnyElement {
-    div()
-        .id(("zzed-other-checkout-attention", index))
-        .child(attention.dot(cx))
-        .tooltip(Tooltip::text(attention.description()))
-        .into_any_element()
+/// The row shows a truncated name and branch, so hovering it shows everything in full.
+fn checkout_tooltip(
+    project_name: SharedString,
+    checkout: &OtherCheckout,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let name = checkout.name.clone();
+    let branch = checkout.branch.clone();
+    let paths = checkout.paths.clone();
+    let attention = checkout.attention;
+    let is_open = matches!(checkout.target, CheckoutTarget::Open(_));
+    Tooltip::element(move |_, cx| {
+        v_flex()
+            .gap_0p5()
+            .child(Label::new(name.clone()))
+            .child(
+                Label::new(format!("Project: {project_name}"))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .when_some(branch.clone(), |this, branch| {
+                this.child(
+                    Label::new(format!("Branch: {branch}"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .child(
+                Label::new(paths.clone())
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                Label::new(if is_open {
+                    "Open in this window. Click to switch to it."
+                } else {
+                    "Not open. Click to open it here."
+                })
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+            )
+            .when_some(attention, |this, attention| {
+                this.child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(attention.dot(cx))
+                        .child(Label::new(attention.description()).size(LabelSize::Small)),
+                )
+            })
+            .into_any_element()
+    })
 }
 
 enum CheckoutTarget {
@@ -99,6 +145,7 @@ enum CheckoutTarget {
 struct OtherCheckout {
     name: SharedString,
     branch: Option<SharedString>,
+    paths: SharedString,
     attention: Option<WorktreeAttention>,
     target: CheckoutTarget,
 }
@@ -106,6 +153,15 @@ struct OtherCheckout {
 struct OtherProject {
     name: SharedString,
     checkouts: Vec<OtherCheckout>,
+}
+
+fn display_paths(paths: &[PathBuf]) -> SharedString {
+    paths
+        .iter()
+        .map(|path| path.compact().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into()
 }
 
 fn path_name(path: &Path) -> SharedString {
@@ -183,6 +239,7 @@ fn other_projects(multi_workspace: &MultiWorkspace, cx: &App) -> Vec<OtherProjec
             checkouts.push(OtherCheckout {
                 name: name.into(),
                 branch,
+                paths: display_paths(paths.paths()),
                 attention: multi_workspace.worktree_attention(workspace),
                 target: CheckoutTarget::Open(workspace.clone()),
             });
@@ -204,6 +261,7 @@ fn other_projects(multi_workspace: &MultiWorkspace, cx: &App) -> Vec<OtherProjec
             checkouts.push(OtherCheckout {
                 name: path_name(&path),
                 branch: branch_by_path.get(&path).cloned(),
+                paths: display_paths(std::slice::from_ref(&path)),
                 attention: None,
                 target: CheckoutTarget::Closed {
                     source: source.clone(),
@@ -272,16 +330,18 @@ pub(crate) fn render(
         .max_h(rems(16.))
         .overflow_y_scroll()
         .py_1();
-    let mut index = 0;
+    let mut index: usize = 0;
     for project in projects {
-        list = list.child(ListSubHeader::new(project.name).inset(true));
+        list = list.child(ListSubHeader::new(project.name.clone()).inset(true));
         for checkout in project.checkouts {
             index += 1;
+            let tooltip = checkout_tooltip(project.name.clone(), &checkout);
             let OtherCheckout {
                 name,
                 branch,
                 attention,
                 target,
+                ..
             } = checkout;
             let is_open = matches!(target, CheckoutTarget::Open(_));
             let click_name = name.clone();
@@ -323,8 +383,9 @@ pub(crate) fn render(
                             }),
                     )
                     .when_some(attention, |this, attention| {
-                        this.end_slot(attention_dot(attention, index, cx))
+                        this.end_slot(attention.dot(cx))
                     })
+                    .tooltip(tooltip)
                     .on_click(move |_, window, cx| {
                         open_checkout(&target, click_name.clone(), window, cx);
                     }),
