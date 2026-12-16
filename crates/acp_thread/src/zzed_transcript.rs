@@ -43,11 +43,21 @@ pub fn zzed_live_thread(session_id: &acp_v2::SessionId, cx: &App) -> Option<Enti
 
 impl AcpThread {
     pub fn zzed_condensed_transcript(&self, cx: &App) -> String {
-        self.zzed_condensed_transcript_through(self.entries.len().saturating_sub(1), cx)
+        self.zzed_condensed_transcript_through(
+            self.entries.len().saturating_sub(1),
+            ZZED_MAX_TRANSCRIPT_BYTES,
+            cx,
+        )
     }
 
-    /// The condensed transcript of the entries up to and including `entry_index`.
-    pub fn zzed_condensed_transcript_through(&self, entry_index: usize, cx: &App) -> String {
+    /// The condensed transcript of the entries up to and including `entry_index`, keeping
+    /// the most recent turns that fit in `max_bytes`.
+    pub fn zzed_condensed_transcript_through(
+        &self,
+        entry_index: usize,
+        max_bytes: usize,
+        cx: &App,
+    ) -> String {
         let entries = self
             .entries
             .get(..=entry_index)
@@ -93,12 +103,12 @@ impl AcpThread {
 
         let title = self.title().unwrap_or_else(|| "Untitled thread".into());
         let mut kept: Vec<&str> = Vec::new();
-        let mut kept_bytes = 0;
+        let mut kept_bytes: usize = 0;
         for turn in turns.iter().rev() {
-            if kept_bytes + turn.len() > ZZED_MAX_TRANSCRIPT_BYTES {
+            if kept_bytes.saturating_add(turn.len()) > max_bytes {
                 if kept.is_empty() {
                     // A single turn over the cap keeps its end.
-                    kept.push(tail(turn, ZZED_MAX_TRANSCRIPT_BYTES));
+                    kept.push(tail(turn, max_bytes));
                 }
                 break;
             }

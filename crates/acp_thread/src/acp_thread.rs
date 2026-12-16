@@ -15424,12 +15424,12 @@ mod tests {
                     .as_deref(),
                 Some("second-reply")
             );
-            let transcript = thread.zzed_condensed_transcript_through(first_turn_end, cx);
+            let transcript = thread.zzed_condensed_transcript_through(first_turn_end, usize::MAX, cx);
             assert!(transcript.contains("One"));
             assert!(!transcript.contains("Two"));
             assert!(
                 thread
-                    .zzed_condensed_transcript_through(second_turn_end, cx)
+                    .zzed_condensed_transcript_through(second_turn_end, usize::MAX, cx)
                     .contains("Two")
             );
             // The user message alone has no agent message in its turn.

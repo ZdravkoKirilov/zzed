@@ -375,7 +375,8 @@ fn continue_thread(
 }
 
 /// Zzed "Fork into" another agent: a new chat whose message editor holds `thread`
-/// up to and including `entry_index`. Nothing reaches the agent until it's sent.
+/// up to and including `entry_index`, in full. Unlike "Continue in New Chat", a fork
+/// never uses the handoff summary model. Nothing reaches the agent until it's sent.
 pub(crate) fn fork_into_agent(
     workspace: WeakEntity<Workspace>,
     source: ContinueSource,
@@ -387,17 +388,12 @@ pub(crate) fn fork_into_agent(
 ) {
     let transcript = thread
         .read(cx)
-        .zzed_condensed_transcript_through(entry_index, cx);
-    continue_with_transcript(
-        workspace,
-        source,
-        Task::ready(transcript),
-        Some(agent),
-        Place::Panel,
-        window,
-        cx,
-    );
+        .zzed_condensed_transcript_through(entry_index, usize::MAX, cx);
+    let blocks = continuation_blocks(&source, FORKED_FROM_THREAD, transcript);
+    open_continuation(&workspace, blocks, agent, Place::Panel, window, cx);
 }
+
+const FORKED_FROM_THREAD: &str = "Continue from this earlier thread, forked at its last turn:\n\n";
 
 /// Zzed: the agents a chat can be forked into or continued with.
 pub(crate) fn agents_for_menu(
