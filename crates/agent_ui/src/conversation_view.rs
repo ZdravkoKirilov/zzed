@@ -41,7 +41,7 @@ use markdown::{
 use parking_lot::{Mutex, RwLock};
 use project::{AgentId, AgentServerStore, Project, ProjectEntryId, ProjectPath};
 
-use crate::agent_images::{AgentImages, ImageFile, PreviewImage, open_image_preview};
+use crate::agent_images::AgentImages;
 use crate::conversation_view::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
 };
@@ -4184,7 +4184,6 @@ fn render_agent_markdown(
 ) -> MarkdownElement {
     let workspace = workspace.clone();
     let worktree_roots = code_span_resolver.worktree_roots(cx);
-    let images = code_span_resolver.images().clone();
     let resolver = code_span_resolver.clone();
     MarkdownElement::new(markdown, style)
         .code_block_renderer(markdown::CodeBlockRenderer::Default {
@@ -4192,30 +4191,14 @@ fn render_agent_markdown(
             wrap_button_visibility: markdown::WrapButtonVisibility::VisibleOnHover,
             border: false,
         })
-        .image_resolver({
-            let images = images.clone();
-            move |dest_url, cx| {
-                images
-                    .read(cx)
-                    .locate(dest_url, cx)
-                    .map(|location| AgentImages::image_source(&images, &location))
-                    .or_else(|| resolve_agent_image(dest_url, &worktree_roots))
-            }
-        })
-        .on_image_click({
-            let workspace = workspace.clone();
-            move |source, dest_url, window, cx| {
-                let location = images.read(cx).locate(&dest_url, cx);
-                let preview = PreviewImage {
-                    source,
-                    image: location
-                        .as_ref()
-                        .and_then(|location| images.read(cx).loaded_image(location)),
-                    file: location.map(ImageFile::Location),
-                    title: Some(dest_url),
-                };
-                open_image_preview(&workspace, preview, window, cx);
-            }
+        .image_resolver(move |dest_url, _cx| resolve_agent_image(dest_url, &worktree_roots))
+        .map(|element| {
+            crate::agent_images::resolve_and_preview_images(
+                element,
+                code_span_resolver.images().clone(),
+                &workspace,
+                code_span_resolver.worktree_roots(cx),
+            )
         })
         .on_url_click(move |text, window, cx| {
             thread_view::open_link(text, &workspace, window, cx);
@@ -4440,6 +4423,8 @@ fn plan_label_markdown_style(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod zzed_tests;
+
     use acp_thread::{ClientUserMessageId, StubAgentConnection};
     use action_log::ActionLog;
     use agent::{AgentTool, EditFileTool, FetchTool, TerminalTool, ToolPermissionContext};
@@ -13619,91 +13604,6 @@ pub(crate) mod tests {
             1,
             "replacement content in the original expanded thought should be searchable",
         );
-    }
-
-    #[gpui::test]
-    async fn test_collapsed_tool_call_shows_image_thumbnail(cx: &mut TestAppContext) {
-        init_test(cx);
-        let connection = StubAgentConnection::new();
-        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
-            acp_v1::ToolCall::new("screenshot", "browser_take_screenshot")
-                .status(acp_v1::ToolCallStatus::Completed)
-                .content(vec![acp_v1::ToolCallContent::Content(
-                    acp_v1::Content::new(png_image()),
-                )]),
-        )]);
-        let (conversation_view, cx) =
-            setup_full_size_conversation_and_send(connection, "Take a screenshot", cx).await;
-
-        assert!(
-            cx.debug_bounds("agent-output-image").is_none(),
-            "the tool call output should start collapsed"
-        );
-        let thumbnail = cx
-            .debug_bounds("agent-image-thumbnail")
-            .expect("a collapsed tool call should still show its screenshot");
-        assert!(thumbnail.size.width > px(0.) && thumbnail.size.height > px(0.));
-
-        cx.simulate_click(thumbnail.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        let workspace = conversation_view.read_with(cx, |view, _| view.workspace.clone());
-        workspace
-            .update(cx, |workspace, cx| {
-                assert!(
-                    workspace
-                        .active_modal::<crate::agent_images::ImagePreviewModal>(cx)
-                        .is_some(),
-                    "clicking a thumbnail should open the full-size preview"
-                );
-            })
-            .expect("workspace should be alive");
-    }
-
-    #[gpui::test]
-    async fn test_screenshot_path_mentioned_by_agent_shows_thumbnail(cx: &mut TestAppContext) {
-        use base64::Engine as _;
-
-        init_test(cx);
-        let acp_v1::ContentBlock::Image(image) = png_image() else {
-            unreachable!();
-        };
-        let png_bytes = base64::engine::general_purpose::STANDARD
-            .decode(image.data)
-            .expect("fixture is valid base64");
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(util::path!("/project"), serde_json::json!({ "shots": {} }))
-            .await;
-        fs.insert_file(util::path!("/project/shots/page.png"), png_bytes)
-            .await;
-        let project = Project::test(fs, [Path::new(util::path!("/project"))], cx).await;
-
-        let connection = StubAgentConnection::new();
-        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
-            acp_v1::ContentChunk::new("Saved the screenshot to `shots/page.png`.".into()),
-        )]);
-        let (conversation_view, cx) = setup_conversation_view_for_project(
-            StubAgentServer::new(connection),
-            project,
-            None,
-            cx,
-        )
-        .await;
-        add_to_workspace_with_size(conversation_view.clone(), true, cx);
-        let thread =
-            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
-        thread
-            .update(cx, |thread, cx| thread.send_raw("Take a screenshot", cx))
-            .await
-            .expect("prompt should succeed");
-        cx.run_until_parked();
-        // The first frame starts loading the file through the project.
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-
-        let thumbnail = cx
-            .debug_bounds("agent-image-thumbnail")
-            .expect("a screenshot path in the reply should get a thumbnail");
-        assert!(thumbnail.size.width > px(0.) && thumbnail.size.height > px(0.));
     }
 
     #[gpui::test]

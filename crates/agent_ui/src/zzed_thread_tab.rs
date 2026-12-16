@@ -88,6 +88,22 @@ const DISCARD_DELAY: Duration = Duration::from_secs(6);
 pub mod zzed_continue_thread;
 pub use zzed_continue_thread::{ContinueInNewThread, ContinueSource, extend_menu_with_continue};
 
+/// The agent panel menu's "Open Thread in Tab" and continue entries, offered
+/// for an empty draft too.
+pub(crate) fn extend_panel_menu(
+    menu: ContextMenu,
+    conversation_view: Option<&Entity<ConversationView>>,
+    workspace: &WeakEntity<Workspace>,
+    cx: &App,
+) -> ContextMenu {
+    let Some(conversation_view) = conversation_view else {
+        return menu;
+    };
+    let menu = menu.action("Open Thread in Tab", Box::new(OpenThreadInTab));
+    let source = ContinueSource::from_open_thread(conversation_view, cx);
+    extend_menu_with_continue(menu, workspace, source, cx).separator()
+}
+
 #[path = "zzed_thread_target.rs"]
 mod zzed_thread_target;
 

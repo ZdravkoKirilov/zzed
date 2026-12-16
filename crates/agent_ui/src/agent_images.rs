@@ -564,3 +564,38 @@ mod tests {
         assert_eq!(paths[1], "shot-1.png");
     }
 }
+
+/// Makes agent markdown resolve images through `AgentImages` (project files,
+/// including remote ones) before `resolve_agent_image`, and open them in the
+/// preview modal when clicked.
+pub(crate) fn resolve_and_preview_images(
+    element: markdown::MarkdownElement,
+    images: Entity<AgentImages>,
+    workspace: &WeakEntity<Workspace>,
+    worktree_roots: Vec<PathBuf>,
+) -> markdown::MarkdownElement {
+    let workspace = workspace.clone();
+    element
+        .image_resolver({
+            let images = images.clone();
+            move |dest_url, cx| {
+                images
+                    .read(cx)
+                    .locate(dest_url, cx)
+                    .map(|location| AgentImages::image_source(&images, &location))
+                    .or_else(|| crate::resolve_agent_image(dest_url, &worktree_roots))
+            }
+        })
+        .on_image_click(move |source, dest_url, window, cx| {
+            let location = images.read(cx).locate(&dest_url, cx);
+            let preview = PreviewImage {
+                source,
+                image: location
+                    .as_ref()
+                    .and_then(|location| images.read(cx).loaded_image(location)),
+                file: location.map(ImageFile::Location),
+                title: Some(dest_url),
+            };
+            open_image_preview(&workspace, preview, window, cx);
+        })
+}
