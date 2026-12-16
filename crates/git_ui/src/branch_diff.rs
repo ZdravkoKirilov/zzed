@@ -70,6 +70,11 @@ impl Addon for BranchDiffAddon {
 }
 
 impl BranchDiff {
+    // Zzed: the review bar and agent tools work on the diff underneath.
+    pub(crate) fn zzed_diff(&self) -> &Entity<DiffMultibuffer> {
+        &self.diff
+    }
+
     pub(crate) fn register(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
         workspace.register_action(|workspace, _: &DeployBranchDiff, window, cx| {
             Self::deploy_branch_diff(workspace, window, cx)

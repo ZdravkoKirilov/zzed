@@ -37,6 +37,10 @@ use workspace::{
 };
 use ztracing::instrument;
 
+// Zzed: viewed checkboxes, test and file filters, chosen file order.
+mod zzed_review;
+pub(crate) use zzed_review::{GitHubLink, is_test_path};
+
 /// Loading every changed file at once makes the first one land no sooner than the
 /// last, leaving a large diff on a spinner. Throughput flattens past this point.
 const MAX_CONCURRENT_BUFFER_LOADS: usize = 16;
@@ -59,6 +63,7 @@ pub struct DiffMultibuffer {
     pending_scroll: Option<PathKey>,
     review_comment_count: usize,
     empty_label: SharedString,
+    zzed_review: zzed_review::ZzedReview,
     _task: Task<Result<()>>,
     _subscription: Subscription,
 }
@@ -96,6 +101,15 @@ impl DiffMultibuffer {
             diff_display_editor
         });
         let editor_subscription = cx.subscribe_in(&editor, window, Self::handle_editor_event);
+        // Zzed: draws the "Viewed" checkbox in each file header.
+        let zzed_review_addon = zzed_review::ZzedReviewAddon {
+            diff: cx.weak_entity(),
+        };
+        editor.update(cx, |editor, cx| {
+            editor
+                .rhs_editor()
+                .update(cx, |editor, _| editor.register_addon(zzed_review_addon))
+        });
 
         let primary_editor = editor.read(cx).rhs_editor().clone();
         let review_comment_subscription =
@@ -171,6 +185,7 @@ impl DiffMultibuffer {
             pending_scroll: None,
             review_comment_count: 0,
             empty_label: empty_label.into(),
+            zzed_review: Default::default(),
             _task: task,
             _subscription: Subscription::join(
                 branch_diff_subscription,
@@ -220,6 +235,10 @@ impl DiffMultibuffer {
         };
         let repo = git_repo.read(cx);
         let path_key = project_diff_path_key(repo, &entry.repo_path, entry.status, cx);
+        // Zzed
+        let path_key = self
+            .zzed_review
+            .ordered_path_key(path_key, &entry.repo_path);
 
         self.move_to_path(path_key, window, cx)
     }
@@ -471,6 +490,7 @@ impl DiffMultibuffer {
                 }
             })
         });
+        let zzed_fold = self.zzed_review_track_buffer(&repo_path, &display_buffer, &diff, cx); // Zzed
         self.buffer_subscriptions.insert(
             repo_path,
             BufferSubscriptions {
@@ -550,6 +570,7 @@ impl DiffMultibuffer {
             })
         });
 
+        needs_fold |= zzed_fold && is_excerpt_newly_added; // Zzed
         if self.multibuffer.read(cx).is_empty()
             && self
                 .editor
@@ -620,9 +641,14 @@ impl DiffMultibuffer {
 
             let mut entries = BTreeMap::new();
             let mut live_repo_paths = HashSet::default();
+            this.zzed_review_sync(repo.as_ref(), &buffers_to_load, cx); // Zzed
             if let Some(repo) = repo {
                 let repo = repo.read(cx);
                 for diff_buffer in buffers_to_load {
+                    // Zzed: files filtered out of the review aren't loaded.
+                    if !this.zzed_review.shows(&diff_buffer.repo_path) {
+                        continue;
+                    }
                     live_repo_paths.insert(diff_buffer.repo_path.clone());
                     let path_key = project_diff_path_key(
                         &repo,
@@ -630,6 +656,10 @@ impl DiffMultibuffer {
                         diff_buffer.file_status,
                         cx,
                     );
+                    // Zzed
+                    let path_key = this
+                        .zzed_review
+                        .ordered_path_key(path_key, &diff_buffer.repo_path);
                     previous_paths.remove(&path_key);
                     entries.insert(path_key, diff_buffer);
                 }

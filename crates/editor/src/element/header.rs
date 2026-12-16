@@ -944,6 +944,10 @@ pub(crate) fn render_buffer_header(
                         .child(
                             h_flex()
                                 .gap_2()
+                                // Zzed
+                                .children(editor_read.addons.values().filter_map(|addon| {
+                                    addon.zzed_render_buffer_header_end_controls(buffer, window, cx)
+                                }))
                                 .when_some(diff_stat, |this, (added, removed)| {
                                     let ui_font_size =
                                         theme_settings::ThemeSettings::get_global(cx)

@@ -188,6 +188,11 @@ impl ProjectDiff {
         self.diff.update(cx, |diff, cx| diff.autoscroll(cx));
     }
 
+    // Zzed: the review bar and agent tools work on the diff underneath.
+    pub(crate) fn zzed_diff(&self) -> &Entity<DiffMultibuffer> {
+        &self.diff
+    }
+
     fn new(
         project: Entity<Project>,
         workspace: Entity<Workspace>,

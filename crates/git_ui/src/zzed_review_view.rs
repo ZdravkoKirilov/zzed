@@ -1,0 +1,786 @@
+//! Zzed: the review bar above project and branch diffs (viewed progress,
+//! "No tests", a file picker, the chosen order, the linked pull request), and
+//! the entry points agents use to show the user chosen files in a chosen order.
+
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use fuzzy::{StringMatch, StringMatchCandidate};
+use git::{repository::RepoPath, status::FileStatus};
+use gpui::{
+    App, Context, DismissEvent, Entity, EventEmitter, Subscription, Task, WeakEntity, Window, rems,
+};
+use picker::{Picker, PickerDelegate};
+use serde::Serialize;
+use settings::GitDiffBaseSetting;
+use ui::{
+    Checkbox, Divider, HighlightedLabel, ListItem, ListItemSpacing, PopoverMenu, Tooltip,
+    prelude::*,
+};
+use util::ResultExt as _;
+use workspace::{ItemHandle, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace};
+
+use crate::branch_diff::BranchDiff;
+use crate::diff_multibuffer::{DiffMultibuffer, GitHubLink, is_test_path};
+use crate::project_diff::ProjectDiff;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZzedReviewDiffKind {
+    /// Uncommitted changes, against HEAD.
+    Uncommitted,
+    /// Every change on the branch, against its merge base with the default branch.
+    Branch,
+}
+
+impl ZzedReviewDiffKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Uncommitted => "uncommitted",
+            Self::Branch => "branch",
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ZzedReviewFile {
+    pub path: String,
+    pub status: &'static str,
+    pub is_test: bool,
+    pub viewed: bool,
+    pub shown: bool,
+}
+
+#[derive(Serialize)]
+pub struct ZzedReviewSnapshot {
+    pub diff: &'static str,
+    pub hide_tests: bool,
+    pub chosen_files: bool,
+    pub chosen_order: bool,
+    /// Shown files, in the order the user sees them.
+    pub shown: Vec<String>,
+    pub files: Vec<ZzedReviewFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<String>,
+}
+
+fn status_name(status: FileStatus) -> &'static str {
+    if status.is_conflicted() {
+        "conflicted"
+    } else if status.is_deleted() {
+        "deleted"
+    } else if status.is_untracked() {
+        "untracked"
+    } else if status.is_created() {
+        "added"
+    } else {
+        "modified"
+    }
+}
+
+fn diff_of_item(
+    item: &dyn ItemHandle,
+    cx: &App,
+) -> Option<(ZzedReviewDiffKind, Entity<DiffMultibuffer>)> {
+    if let Some(project_diff) = item.act_as::<ProjectDiff>(cx) {
+        return Some((
+            ZzedReviewDiffKind::Uncommitted,
+            project_diff.read(cx).zzed_diff().clone(),
+        ));
+    }
+    let branch_diff = item.act_as::<BranchDiff>(cx)?;
+    Some((
+        ZzedReviewDiffKind::Branch,
+        branch_diff.read(cx).zzed_diff().clone(),
+    ))
+}
+
+/// The review diff open in `workspace`: of `kind` if given, the active one
+/// first.
+fn review_diff(
+    workspace: &Workspace,
+    kind: Option<ZzedReviewDiffKind>,
+    cx: &App,
+) -> Option<(ZzedReviewDiffKind, Entity<DiffMultibuffer>)> {
+    workspace
+        .active_item(cx)
+        .into_iter()
+        .chain(workspace.items(cx).map(|item| item.boxed_clone()))
+        .filter_map(|item| diff_of_item(item.as_ref(), cx))
+        .find(|(found, _)| kind.is_none_or(|kind| kind == *found))
+}
+
+/// Opens (or focuses) the review diff of `kind`; without one, an open review
+/// diff, else the diff the `git.diff_base` setting picks.
+pub fn zzed_open_review(
+    workspace: &Entity<Workspace>,
+    kind: Option<ZzedReviewDiffKind>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    workspace.update(cx, |workspace, cx| {
+        let kind = kind
+            .or_else(|| review_diff(workspace, None, cx).map(|(kind, _)| kind))
+            .unwrap_or_else(|| {
+                match workspace
+                    .project()
+                    .read(cx)
+                    .git_store()
+                    .read(cx)
+                    .diff_base()
+                {
+                    GitDiffBaseSetting::DefaultBranch => ZzedReviewDiffKind::Branch,
+                    GitDiffBaseSetting::Head => ZzedReviewDiffKind::Uncommitted,
+                }
+            });
+        if let Some((_, diff)) = review_diff(workspace, Some(kind), cx) {
+            let item = workspace
+                .items(cx)
+                .find(|item| {
+                    diff_of_item(item.as_ref(), cx).is_some_and(|(_, candidate)| candidate == diff)
+                })
+                .map(|item| item.boxed_clone());
+            if let Some(item) = item {
+                workspace.activate_item(item.as_ref(), true, false, window, cx);
+                return;
+            }
+        }
+        match kind {
+            ZzedReviewDiffKind::Uncommitted => ProjectDiff::deploy_at(workspace, None, window, cx),
+            ZzedReviewDiffKind::Branch => BranchDiff::deploy_branch_diff(workspace, window, cx),
+        }
+    });
+}
+
+/// The review state, once the diff of `kind` (or any) has loaded its files.
+pub fn zzed_review_snapshot(
+    workspace: &Entity<Workspace>,
+    kind: Option<ZzedReviewDiffKind>,
+    cx: &App,
+) -> Option<ZzedReviewSnapshot> {
+    let (kind, diff) = review_diff(workspace.read(cx), kind, cx)?;
+    let diff = diff.read(cx);
+    if !diff.zzed_is_loaded(cx) {
+        return None;
+    }
+    let review = diff.zzed_review();
+    let shown = review.shown_files();
+    Some(ZzedReviewSnapshot {
+        diff: kind.name(),
+        hide_tests: review.hide_tests(),
+        chosen_files: review.has_chosen_files(),
+        chosen_order: review.has_chosen_order(),
+        shown: shown
+            .iter()
+            .map(|path| path.as_unix_str().to_string())
+            .collect(),
+        files: review
+            .files()
+            .iter()
+            .map(|(path, status)| ZzedReviewFile {
+                path: path.as_unix_str().to_string(),
+                status: status_name(*status),
+                is_test: is_test_path(path),
+                viewed: review.is_viewed(path),
+                shown: shown.contains(path),
+            })
+            .collect(),
+        pull_request: match review.github() {
+            GitHubLink::Linked(pull_request) => Some(pull_request.url.clone()),
+            _ => None,
+        },
+    })
+}
+
+/// Shows only `files` (repository-relative or absolute paths), in their
+/// order, or every file when `files` is `None`. Returns the paths that aren't
+/// in the diff.
+pub fn zzed_apply_review(
+    workspace: &Entity<Workspace>,
+    kind: Option<ZzedReviewDiffKind>,
+    files: Option<Vec<String>>,
+    hide_tests: Option<bool>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<Vec<String>> {
+    let Some((_, diff)) = review_diff(workspace.read(cx), kind, cx) else {
+        bail!("No diff is open");
+    };
+    let work_directory = diff
+        .read(cx)
+        .repo(cx)
+        .map(|repo| repo.read(cx).work_directory_abs_path.clone());
+    let mut unknown = Vec::new();
+    let chosen = files.map(|files| {
+        let review = diff.read(cx).zzed_review();
+        let mut chosen = Vec::new();
+        for file in files {
+            let relative = work_directory
+                .as_ref()
+                .and_then(|directory| {
+                    std::path::Path::new(&file)
+                        .strip_prefix(directory.as_ref())
+                        .ok()
+                        .map(|path| path.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| file.trim_start_matches("./").to_string());
+            match RepoPath::new(&relative).ok().filter(|path| {
+                review
+                    .files()
+                    .iter()
+                    .any(|(candidate, _)| candidate == path)
+            }) {
+                Some(path) if !chosen.contains(&path) => chosen.push(path),
+                Some(_) => {}
+                None => unknown.push(file),
+            }
+        }
+        chosen
+    });
+    diff.update(cx, |diff, cx| {
+        if let Some(hide_tests) = hide_tests.or(chosen.as_ref().map(|_| false)) {
+            diff.zzed_review_set_hide_tests_quietly(hide_tests);
+        }
+        diff.zzed_set_files(chosen, true, window, cx);
+    });
+    Ok(unknown)
+}
+
+pub struct ZzedReviewToolbar {
+    diff: Option<Entity<DiffMultibuffer>>,
+    _observation: Option<Subscription>,
+}
+
+impl ZzedReviewToolbar {
+    pub fn new(_: &mut Context<Self>) -> Self {
+        Self {
+            diff: None,
+            _observation: None,
+        }
+    }
+}
+
+impl EventEmitter<ToolbarItemEvent> for ZzedReviewToolbar {}
+
+impl ToolbarItemView for ZzedReviewToolbar {
+    fn set_active_pane_item(
+        &mut self,
+        active_pane_item: Option<&dyn ItemHandle>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ToolbarItemLocation {
+        self.diff = active_pane_item
+            .and_then(|item| diff_of_item(item, cx))
+            .map(|(_, diff)| diff);
+        self._observation = self
+            .diff
+            .as_ref()
+            .map(|diff| cx.observe(diff, |_, _, cx| cx.notify()));
+        cx.notify();
+        if self.diff.is_some() {
+            ToolbarItemLocation::Secondary
+        } else {
+            ToolbarItemLocation::Hidden
+        }
+    }
+}
+
+impl Render for ZzedReviewToolbar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(diff) = self.diff.clone() else {
+            return div().into_any_element();
+        };
+        let review = diff.read(cx).zzed_review();
+        let total = review.files().len();
+        let viewed = review.viewed_count();
+        let shown = review.shown_files().len();
+        let hide_tests = review.hide_tests();
+        let has_chosen_files = review.has_chosen_files();
+        let has_chosen_order = review.has_chosen_order();
+        let github = review.github().clone();
+        let github_error = review.github_error().cloned();
+
+        let files_label = if shown == total {
+            format!("All {total} files")
+        } else {
+            format!("{shown} of {total} files")
+        };
+
+        h_flex()
+            .w_full()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                Label::new(format!("{viewed}/{total} viewed"))
+                    .size(LabelSize::Small)
+                    .color(if total > 0 && viewed == total {
+                        Color::Success
+                    } else {
+                        Color::Muted
+                    }),
+            )
+            .child(Divider::vertical())
+            .child(
+                Checkbox::new("zzed-review-hide-tests", hide_tests.into())
+                    .label("No tests")
+                    .label_size(LabelSize::Small)
+                    .on_click({
+                        let diff = diff.downgrade();
+                        move |state, window, cx| {
+                            let hide_tests = state.selected();
+                            diff.update(cx, |diff, cx| {
+                                diff.zzed_set_hide_tests(hide_tests, window, cx)
+                            })
+                            .log_err();
+                        }
+                    }),
+            )
+            .child({
+                let diff = diff.downgrade();
+                PopoverMenu::new("zzed-review-files")
+                    .trigger(
+                        Button::new("zzed-review-files-trigger", files_label)
+                            .label_size(LabelSize::Small)
+                            .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+                    )
+                    .menu(move |window, cx| {
+                        let delegate = ReviewFilesDelegate::new(diff.clone(), cx)?;
+                        Some(cx.new(|cx| {
+                            Picker::uniform_list(delegate, window, cx)
+                                .initial_width(rems(34.))
+                                .max_height(rems(24.))
+                        }))
+                    })
+            })
+            .when(has_chosen_files, |this| {
+                this.child(
+                    Button::new("zzed-review-show-all", "Show all")
+                        .label_size(LabelSize::Small)
+                        .on_click({
+                            let diff = diff.downgrade();
+                            move |_, window, cx| {
+                                diff.update(cx, |diff, cx| {
+                                    diff.zzed_set_files(None, false, window, cx)
+                                })
+                                .log_err();
+                            }
+                        }),
+                )
+            })
+            .when(has_chosen_order, |this| {
+                this.child(
+                    Button::new("zzed-review-reset-order", "Custom order")
+                        .label_size(LabelSize::Small)
+                        .end_icon(Icon::new(IconName::Close).size(IconSize::XSmall))
+                        .tooltip(Tooltip::text("Go back to the diff's own order"))
+                        .on_click({
+                            let diff = diff.downgrade();
+                            move |_, window, cx| {
+                                diff.update(cx, |diff, cx| diff.zzed_reset_order(window, cx))
+                                    .log_err();
+                            }
+                        }),
+                )
+            })
+            .child(div().flex_1())
+            .when_some(github_error, |this, error| {
+                this.child(
+                    Label::new(error)
+                        .size(LabelSize::Small)
+                        .color(Color::Error)
+                        .truncate(),
+                )
+            })
+            .child(render_github_link(github, diff.downgrade()))
+            .into_any_element()
+    }
+}
+
+fn render_github_link(github: GitHubLink, diff: WeakEntity<DiffMultibuffer>) -> AnyElement {
+    let refresh = IconButton::new("zzed-review-github-refresh", IconName::RotateCw)
+        .icon_size(IconSize::XSmall)
+        .tooltip(Tooltip::text("Reload viewed files from GitHub"))
+        .on_click(move |_, _, cx| {
+            diff.update(cx, |diff, cx| diff.zzed_refresh_github(cx))
+                .log_err();
+        });
+    match github {
+        GitHubLink::Off => Label::new("Viewed files are saved in Zzed")
+            .size(LabelSize::Small)
+            .color(Color::Muted)
+            .into_any_element(),
+        GitHubLink::Loading => Label::new("Looking for a pull request…")
+            .size(LabelSize::Small)
+            .color(Color::Muted)
+            .into_any_element(),
+        GitHubLink::NoPullRequest => h_flex()
+            .gap_1()
+            .child(
+                Label::new("No open PR, viewed files are saved in Zzed")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(refresh)
+            .into_any_element(),
+        GitHubLink::Failed(error) => h_flex()
+            .gap_1()
+            .child(
+                Label::new("Couldn't reach GitHub")
+                    .size(LabelSize::Small)
+                    .color(Color::Warning),
+            )
+            .id("zzed-review-github-failed")
+            .tooltip(Tooltip::text(error))
+            .child(refresh)
+            .into_any_element(),
+        GitHubLink::Linked(pull_request) => {
+            let url = pull_request.url.clone();
+            h_flex()
+                .gap_1()
+                .child(
+                    Button::new(
+                        "zzed-review-pull-request",
+                        format!("Synced with PR #{}", pull_request.number),
+                    )
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(IconName::Github).size(IconSize::XSmall))
+                    .tooltip(Tooltip::text("Open the pull request"))
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+                .child(refresh)
+                .into_any_element()
+        }
+    }
+}
+
+struct ReviewFilesDelegate {
+    diff: WeakEntity<DiffMultibuffer>,
+    /// Shown files in their order, then the hidden ones.
+    paths: Vec<RepoPath>,
+    matches: Vec<StringMatch>,
+    selected_index: usize,
+}
+
+impl ReviewFilesDelegate {
+    fn new(diff: WeakEntity<DiffMultibuffer>, cx: &App) -> Option<Self> {
+        let review_diff = diff.upgrade()?;
+        let review = review_diff.read(cx).zzed_review();
+        let mut paths = review.shown_files();
+        for (path, _) in review.files() {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+        Some(Self {
+            diff,
+            paths,
+            matches: Vec::new(),
+            selected_index: 0,
+        })
+    }
+}
+
+impl PickerDelegate for ReviewFilesDelegate {
+    type ListItem = ListItem;
+
+    fn name() -> &'static str {
+        "zzed review files"
+    }
+
+    fn placeholder_text(&self, _: &mut Window, _: &mut App) -> Arc<str> {
+        "Show or hide files…".into()
+    }
+
+    fn match_count(&self) -> usize {
+        self.matches.len()
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    fn set_selected_index(&mut self, index: usize, _: &mut Window, _: &mut Context<Picker<Self>>) {
+        self.selected_index = index;
+    }
+
+    fn update_matches(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Task<()> {
+        let candidates = self
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| StringMatchCandidate::new(index, path.as_unix_str()))
+            .collect::<Vec<_>>();
+        cx.spawn_in(window, async move |picker, cx| {
+            let matches = if query.is_empty() {
+                candidates
+                    .into_iter()
+                    .map(|candidate| StringMatch {
+                        candidate_id: candidate.id,
+                        string: candidate.string,
+                        positions: Vec::new(),
+                        score: 0.0,
+                    })
+                    .collect()
+            } else {
+                fuzzy::match_strings_sync(
+                    &candidates,
+                    &query,
+                    true,
+                    true,
+                    10_000,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+            };
+            picker
+                .update(cx, |picker, _| {
+                    let delegate = &mut picker.delegate;
+                    delegate.matches = matches;
+                    delegate.selected_index = delegate
+                        .selected_index
+                        .min(delegate.matches.len().saturating_sub(1));
+                })
+                .log_err();
+        })
+    }
+
+    fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let Some(path) = self
+            .matches
+            .get(self.selected_index)
+            .and_then(|hit| self.paths.get(hit.candidate_id))
+            .cloned()
+        else {
+            return;
+        };
+        self.diff
+            .update(cx, |diff, cx| diff.zzed_toggle_file(path, window, cx))
+            .log_err();
+        cx.notify();
+    }
+
+    fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<Self>>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn render_match(
+        &self,
+        index: usize,
+        selected: bool,
+        _: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<Self::ListItem> {
+        let hit = self.matches.get(index)?;
+        let path = self.paths.get(hit.candidate_id)?;
+        let diff = self.diff.upgrade()?;
+        let review = diff.read(cx).zzed_review();
+        let shown = review.shows(path);
+        let viewed = review.is_viewed(path);
+        Some(
+            ListItem::new(("zzed-review-file", index))
+                .inset(true)
+                .spacing(ListItemSpacing::Sparse)
+                .toggle_state(selected)
+                .start_slot(
+                    Checkbox::new(("zzed-review-file-shown", index), shown.into())
+                        .visualization_only(true),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_between()
+                        .child(HighlightedLabel::new(
+                            hit.string.clone(),
+                            hit.positions.clone(),
+                        ))
+                        .when(viewed, |this| {
+                            this.child(
+                                Label::new("viewed")
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                        }),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use project::{FakeFs, Project};
+    use serde_json::json;
+    use settings::{DiffViewStyle, SettingsStore};
+    use std::path::Path;
+    use util::path;
+    use workspace::{CloseActiveItem, MultiWorkspace};
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Unified);
+                });
+            });
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            crate::init(cx);
+        });
+    }
+
+    fn shown(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        cx.update(|_, cx| zzed_review_snapshot(workspace, None, cx))
+            .expect("the diff has loaded")
+            .shown
+    }
+
+    fn excerpt_files(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<ProjectDiff>(cx)
+                .expect("a project diff is open")
+                .read(cx)
+                .excerpt_file_paths(cx)
+        })
+    }
+
+    fn is_viewed(workspace: &Entity<Workspace>, path: &str, cx: &mut VisualTestContext) -> bool {
+        cx.update(|_, cx| zzed_review_snapshot(workspace, None, cx))
+            .expect("the diff has loaded")
+            .files
+            .into_iter()
+            .find(|file| file.path == path)
+            .expect("the file is in the diff")
+            .viewed
+    }
+
+    #[gpui::test]
+    async fn test_review_filters_order_and_viewed_state(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "docs": { "guide.md": "new guide\n" },
+                "src": {
+                    "api.rs": "new api\n",
+                    "model.rs": "new model\n",
+                    "model_test.rs": "new model test\n",
+                },
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("docs/guide.md", "old guide\n".into()),
+                ("src/api.rs", "old api\n".into()),
+                ("src/model.rs", "old model\n".into()),
+                ("src/model_test.rs", "old model test\n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            zzed_open_review(
+                &workspace,
+                Some(ZzedReviewDiffKind::Uncommitted),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let everything = vec![
+            "docs/guide.md",
+            "src/api.rs",
+            "src/model.rs",
+            "src/model_test.rs",
+        ];
+        assert_eq!(shown(&workspace, cx), everything);
+        assert_eq!(excerpt_files(&workspace, cx), everything);
+
+        let unknown = cx
+            .update(|window, cx| {
+                zzed_apply_review(
+                    &workspace,
+                    None,
+                    Some(vec![
+                        "src/model.rs".into(),
+                        path!("/project/src/api.rs").into(),
+                        "src/missing.rs".into(),
+                    ]),
+                    None,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(unknown, vec!["src/missing.rs".to_string()]);
+        assert_eq!(shown(&workspace, cx), vec!["src/model.rs", "src/api.rs"]);
+        assert_eq!(
+            excerpt_files(&workspace, cx),
+            vec!["src/model.rs", "src/api.rs"]
+        );
+
+        cx.update(|window, cx| zzed_apply_review(&workspace, None, None, Some(true), window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let without_tests = vec!["docs/guide.md", "src/api.rs", "src/model.rs"];
+        assert_eq!(shown(&workspace, cx), without_tests);
+        assert_eq!(excerpt_files(&workspace, cx), without_tests);
+
+        let diff = workspace.update(cx, |workspace, cx| {
+            review_diff(workspace, None, cx).unwrap().1
+        });
+        diff.update(cx, |diff, cx| {
+            diff.zzed_set_viewed(RepoPath::new("src/api.rs").unwrap(), true, cx)
+        });
+        cx.run_until_parked();
+        assert!(is_viewed(&workspace, "src/api.rs", cx));
+        assert!(!is_viewed(&workspace, "src/model.rs", cx));
+
+        // A new diff view reads the viewed files back from the database.
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.active_pane().update(cx, |pane, cx| {
+                    pane.close_active_item(&CloseActiveItem::default(), window, cx)
+                })
+            })
+            .await
+            .unwrap();
+        cx.update(|window, cx| {
+            zzed_open_review(
+                &workspace,
+                Some(ZzedReviewDiffKind::Uncommitted),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(is_viewed(&workspace, "src/api.rs", cx));
+
+        // Changing the file's diff clears it, and changing it back restores it.
+        fs.insert_file(path!("/project/src/api.rs"), b"newer api\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        assert!(!is_viewed(&workspace, "src/api.rs", cx));
+        fs.insert_file(path!("/project/src/api.rs"), b"new api\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        assert!(is_viewed(&workspace, "src/api.rs", cx));
+    }
+}

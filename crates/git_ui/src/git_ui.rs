@@ -63,6 +63,8 @@ pub mod staged_diff;
 pub mod stash_picker;
 pub mod text_diff_view;
 pub mod unstaged_diff;
+mod zzed_github_viewed; // Zzed
+pub mod zzed_review_view; // Zzed
 
 pub use blame_ui::GitBlameStatus;
 pub use conflict_view::MergeConflictIndicator;

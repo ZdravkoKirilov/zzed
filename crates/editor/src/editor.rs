@@ -780,6 +780,16 @@ pub trait Addon: 'static {
         None
     }
 
+    /// Zzed: controls drawn at the end of a buffer header, before its diff stat.
+    fn zzed_render_buffer_header_end_controls(
+        &self,
+        _: &language::BufferSnapshot,
+        _: &Window,
+        _: &App,
+    ) -> Option<AnyElement> {
+        None
+    }
+
     fn extend_buffer_header_context_menu(
         &self,
         menu: ui::ContextMenu,

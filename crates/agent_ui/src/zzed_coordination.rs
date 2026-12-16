@@ -8,6 +8,9 @@
 //! relays to it (`zed --zzed-mcp-bridge` here, `zzed-mcp-bridge` of the remote
 //! server over SSH, through a socket forwarded back to this machine). The
 //! relay names its session first, so a call knows which thread made it.
+//!
+//! Agents can also steer the user's diff review: list the changed files and
+//! show only some of them, in an order that explains a change.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -44,6 +47,9 @@ use crate::conversation_view::ThreadView;
 use crate::thread_metadata_store::ThreadMetadataStore;
 use crate::zzed_thread_reference::{thread_reference_link, thread_transcript};
 use crate::{Agent, AgentInitialContent, ConversationView};
+
+#[path = "zzed_coordination/zzed_review_tools.rs"]
+mod zzed_review_tools;
 
 const SERVER_NAME: &str = "zzed";
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -86,6 +92,8 @@ pub(super) fn init(cx: &mut App) {
         server.add_tool(WaitForThreadTool);
         server.add_tool(OpenChatTool(state.clone()));
         server.add_tool(ConfigureChatTool);
+        server.add_tool(zzed_review_tools::ListReviewFilesTool(state.clone()));
+        server.add_tool(zzed_review_tools::ShowReviewFilesTool(state.clone()));
         let socket_path = server.socket_path().to_path_buf();
         let host = SessionServer {
             socket_path,
