@@ -17,9 +17,6 @@ use std::{
 use text::{Edit, Patch, Rope};
 use util::{RangeExt, ResultExt as _};
 
-mod zzed_checkpoints;
-pub use zzed_checkpoints::CheckpointId;
-
 /// Stores undo information for a single buffer's rejected edits
 #[derive(Clone)]
 pub struct PerBufferUndo {
@@ -68,8 +65,6 @@ pub struct ActionLog {
     /// the tool calls editing each one. Changes to these buffers (for example a reload
     /// after the agent wrote the file) are credited to the agent instead of the user.
     external_agent_edits: BTreeMap<Entity<Buffer>, usize>,
-    /// Zzed: the files agents changed since each prompt, to put back on rewind.
-    checkpoints: zzed_checkpoints::Checkpoints,
 }
 
 impl ActionLog {
@@ -82,7 +77,6 @@ impl ActionLog {
             last_reject_undo: None,
             file_read_times: HashMap::default(),
             external_agent_edits: BTreeMap::default(),
-            checkpoints: Default::default(),
         }
     }
 
@@ -251,7 +245,6 @@ impl ActionLog {
         // Zzed: while an external agent edits this file, its disk writes arrive as buffer
         // reloads. Credit them to the agent so they show up for review.
         let author = if self.external_agent_edits.contains_key(&buffer) {
-            self.checkpoint_agent_edited(&buffer, cx);
             ChangeAuthor::Agent
         } else {
             ChangeAuthor::User
@@ -271,7 +264,6 @@ impl ActionLog {
                 log.begin_external_agent_edit(buffer.clone(), cx)
             });
         }
-        self.checkpoint_before_agent_edit(&buffer, false, cx);
         if !self.tracked_buffers.contains_key(&buffer) {
             let exists_on_disk = buffer
                 .read(cx)
@@ -331,7 +323,6 @@ impl ActionLog {
                 log.set_external_agent_edit_base(buffer.clone(), base_text, cx)
             });
         }
-        self.checkpoint_late_agent_edit(&buffer, base_text, cx);
         let tracked_buffer = self.track_buffer_internal(buffer, false, cx);
         tracked_buffer.diff_base = Rope::from(base_text);
         tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
@@ -654,7 +645,6 @@ impl ActionLog {
         if record_file_read_time {
             self.update_file_read_time(&buffer, cx);
         }
-        self.checkpoint_before_agent_edit(&buffer, false, cx);
         self.track_buffer_internal(buffer, false, cx);
     }
 
@@ -678,7 +668,6 @@ impl ActionLog {
         if record_file_read_time {
             self.update_file_read_time(&buffer, cx);
         }
-        self.checkpoint_before_agent_edit(&buffer, false, cx);
         self.track_buffer_internal(buffer, true, cx);
     }
 
@@ -702,7 +691,6 @@ impl ActionLog {
         if record_file_read_time {
             self.update_file_read_time(&buffer, cx);
         }
-        self.checkpoint_agent_edited(&buffer, cx);
         let new_version = buffer.read(cx).version();
         let tracked_buffer = self.track_buffer_internal(buffer, false, cx);
         if let TrackedBufferStatus::Deleted = tracked_buffer.status {
@@ -716,7 +704,6 @@ impl ActionLog {
     pub fn will_delete_buffer(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
         // Ok to propagate file read time removal to linked action log
         self.remove_file_read_time(&buffer, cx);
-        self.checkpoint_before_agent_edit(&buffer, true, cx);
         let has_linked_action_log = self.linked_action_log.is_some();
         let tracked_buffer = self.track_buffer_internal(buffer.clone(), false, cx);
         match tracked_buffer.status {
