@@ -679,10 +679,48 @@ impl ZzedThreadTab {
                 .and_then(|metadata| metadata.title_override.clone())
         });
         let title = title_override.unwrap_or_else(|| self.conversation_view.read(cx).title(cx));
+        let title = plain_tab_title(&title);
         if title != self.title {
             self.title = title;
             cx.emit(ItemEvent::UpdateTab);
         }
+    }
+}
+
+/// About 25 characters, close to a typical file tab; the full title is in
+/// the tab's tooltip.
+const MAX_TAB_TITLE_WIDTH: gpui::Pixels = gpui::px(200.);
+
+/// Agents often title threads with their first line of Markdown, such as
+/// "# Deep review: **Bookie** card". Tabs show it without the markup.
+fn plain_tab_title(title: &SharedString) -> SharedString {
+    let without_heading = title.trim_start().trim_start_matches('#').trim_start();
+    let mut plain = String::with_capacity(without_heading.len());
+    let characters: Vec<char> = without_heading.chars().collect();
+    for (index, character) in characters.iter().enumerate() {
+        let previous = index.checked_sub(1).and_then(|index| characters.get(index));
+        let next = characters.get(index + 1);
+        let is_markup = match character {
+            '*' | '`' => true,
+            // Underscores inside words (snake_case) are kept; only those
+            // that open or close an emphasized span are dropped.
+            '_' => {
+                let is_word = |character: Option<&char>| {
+                    character.is_some_and(|character| character.is_alphanumeric())
+                };
+                !(is_word(previous) && is_word(next))
+            }
+            _ => false,
+        };
+        if !is_markup {
+            plain.push(*character);
+        }
+    }
+    let plain = plain.trim();
+    if plain.is_empty() || plain == title.as_ref() {
+        title.clone()
+    } else {
+        plain.to_string().into()
     }
 }
 
@@ -964,9 +1002,11 @@ impl Item for ZzedThreadTab {
                                 }),
                         )
                     })
+                    .max_w(MAX_TAB_TITLE_WIDTH)
                     .child(
                         Label::new(self.title.clone())
                             .single_line()
+                            .truncate()
                             .color(params.text_color())
                             .when(ephemeral, |label| label.italic())
                             .when(self.rename_editor.is_some(), |label| label.alpha(0.)),
@@ -1390,6 +1430,28 @@ mod persistence {
                 FROM zzed_thread_tabs
                 WHERE item_id = ? AND workspace_id = ?
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod zzed_tab_title_tests {
+    use super::plain_tab_title;
+
+    #[test]
+    fn strips_markdown_from_tab_titles() {
+        let cases = [
+            (
+                "# Deep review: Bookie card-sized image derivatives (read-only)",
+                "Deep review: Bookie card-sized image derivatives (read-only)",
+            ),
+            ("## **Fix** the `parser`", "Fix the parser"),
+            ("_Refactor_ zzed_thread_tab", "Refactor zzed_thread_tab"),
+            ("Tell me a joke", "Tell me a joke"),
+            ("#", "#"),
+        ];
+        for (title, expected) in cases {
+            assert_eq!(plain_tab_title(&title.into()).as_ref(), expected, "{title}");
         }
     }
 }
