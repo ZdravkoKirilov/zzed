@@ -43,8 +43,17 @@ pub fn zzed_live_thread(session_id: &acp_v2::SessionId, cx: &App) -> Option<Enti
 
 impl AcpThread {
     pub fn zzed_condensed_transcript(&self, cx: &App) -> String {
+        self.zzed_condensed_transcript_through(self.entries.len().saturating_sub(1), cx)
+    }
+
+    /// The condensed transcript of the entries up to and including `entry_index`.
+    pub fn zzed_condensed_transcript_through(&self, entry_index: usize, cx: &App) -> String {
+        let entries = self
+            .entries
+            .get(..=entry_index)
+            .unwrap_or(self.entries.as_slice());
         let mut turns: Vec<String> = Vec::new();
-        for entry in &self.entries {
+        for entry in entries {
             let text = match entry {
                 AgentThreadEntry::UserMessage(message) => {
                     turns.push(String::new());

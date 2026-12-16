@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use acp_thread::AcpThread;
 use agent_client_protocol::v2::schema as acp;
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result};
@@ -370,6 +371,58 @@ fn continue_thread(
     let transcript = thread_transcript(&source.session_id, &project, cx).unwrap_or_else(|| {
         Task::ready(format!("[Thread \"{}\" could not be found]", source.title))
     });
+    continue_with_transcript(workspace, source, transcript, agent, place, window, cx);
+}
+
+/// Zzed "Fork into" another agent: a new chat whose message editor holds `thread`
+/// up to and including `entry_index`. Nothing reaches the agent until it's sent.
+pub(crate) fn fork_into_agent(
+    workspace: WeakEntity<Workspace>,
+    source: ContinueSource,
+    thread: &Entity<AcpThread>,
+    entry_index: usize,
+    agent: Agent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let transcript = thread
+        .read(cx)
+        .zzed_condensed_transcript_through(entry_index, cx);
+    continue_with_transcript(
+        workspace,
+        source,
+        Task::ready(transcript),
+        Some(agent),
+        Place::Panel,
+        window,
+        cx,
+    );
+}
+
+/// Zzed: the agents a chat can be forked into or continued with.
+pub(crate) fn agents_for_menu(
+    project: &Entity<Project>,
+    cx: &App,
+) -> Vec<(Agent, SharedString, Option<Option<SharedString>>)> {
+    installed_agents(project, cx)
+}
+
+pub(crate) fn agent_menu_entry(
+    label: SharedString,
+    icon_path: Option<Option<SharedString>>,
+) -> ui::ContextMenuEntry {
+    new_thread_menu_entry(label, icon_path, None)
+}
+
+fn continue_with_transcript(
+    workspace: WeakEntity<Workspace>,
+    source: ContinueSource,
+    transcript: Task<String>,
+    agent: Option<Agent>,
+    place: Place,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let agent = agent.unwrap_or_else(|| source.agent.clone());
     let summary_model = match handoff_summary_model(cx) {
         Some(Ok(model)) => Some(model),

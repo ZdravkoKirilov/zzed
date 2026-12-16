@@ -1,8 +1,9 @@
-//! Zzed: "Fork from here" at the end of each turn. The fork is a new chat holding the
+//! Zzed: "Fork into" at the end of each turn: a new chat, for any agent, holding the
 //! thread up to that turn; files are left as they are.
 //!
-//! Agents that announce fork cursors (Claude Code) fork at the cursor after the turn.
-//! Droid has no cursors but forks through the turn that holds one of its messages.
+//! Forking into the thread's own agent forks its real session: agents that announce fork
+//! cursors (Claude Code) fork at the cursor after the turn, and Droid, which has none,
+//! forks through the turn that holds one of its messages.
 
 use acp_thread::AcpThread;
 use agent_client_protocol::v2::schema as acp;
@@ -10,10 +11,13 @@ use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
 use gpui::{
     AnyElement, App, Entity, IntoElement as _, SharedString, TaskExt as _, WeakEntity, Window,
 };
-use ui::{IconButton, IconName, IconSize, Tooltip, prelude::*};
+use ui::{ContextMenu, IconButton, IconName, IconSize, PopoverMenu, Tooltip, prelude::*};
 use workspace::Workspace;
 
 use super::AgentPanel;
+use super::zzed_thread_tab::zzed_continue_thread::{
+    ContinueSource, agent_menu_entry, agents_for_menu, fork_into_agent,
+};
 use crate::{Agent, AgentThreadSource, ConversationView};
 
 enum ForkPoint {
@@ -37,8 +41,10 @@ fn fork_point(thread: &AcpThread, entry_index: usize) -> Option<ForkPoint> {
     None
 }
 
-/// The "Fork from here" button for the turn that ends at `entry_index`, when the agent
-/// can fork there.
+/// The "Fork into" menu for the turn that ends at `entry_index`. The thread's own agent
+/// forks its real session when it can (no history is resent); any other agent, or one
+/// that can't fork there, gets a new chat with the history up to this turn attached to
+/// its first message, which is only sent when the user sends it.
 pub(crate) fn render_fork_button(
     thread: &Entity<AcpThread>,
     entry_index: usize,
@@ -46,26 +52,78 @@ pub(crate) fn render_fork_button(
     workspace: &WeakEntity<Workspace>,
     cx: &App,
 ) -> Option<AnyElement> {
-    if !cx.has_flag::<AcpBetaFeatureFlag>() {
-        return None;
-    }
-    fork_point(thread.read(cx), entry_index)?;
+    let conversation = conversation_view.upgrade()?;
+    let own_agent = conversation.read(cx).agent_key().clone();
     let thread = thread.clone();
     let conversation_view = conversation_view.clone();
     let workspace = workspace.clone();
+    let trigger = IconButton::new(("zzed-fork-from-here", entry_index), IconName::GitBranch)
+        .icon_size(IconSize::Small)
+        .icon_color(Color::Muted);
     Some(
-        IconButton::new(("zzed-fork-from-here", entry_index), IconName::GitBranch)
-            .icon_size(IconSize::Small)
-            .icon_color(Color::Muted)
-            .tooltip(Tooltip::text("Fork Chat From Here"))
-            .on_click(move |_, window, cx| {
-                let Some(agent) = conversation_view
-                    .upgrade()
-                    .map(|view| view.read(cx).agent_key().clone())
-                else {
-                    return;
-                };
-                fork_thread_at(&thread, entry_index, agent, workspace.clone(), window, cx);
+        PopoverMenu::new(("zzed-fork-into", entry_index))
+            .trigger_with_tooltip(trigger, Tooltip::text("Fork Chat From Here Into…"))
+            .anchor(gpui::Anchor::BottomRight)
+            .menu(move |window, cx| {
+                let thread = thread.clone();
+                let conversation_view = conversation_view.clone();
+                let workspace = workspace.clone();
+                let own_agent = own_agent.clone();
+                Some(ContextMenu::build(
+                    window,
+                    cx,
+                    move |mut menu, _window, cx| {
+                        let project = thread.read(cx).project().clone();
+                        let can_fork_session = cx.has_flag::<AcpBetaFeatureFlag>()
+                            && fork_point(thread.read(cx), entry_index).is_some();
+                        menu = menu.header("Fork Into");
+                        for (agent, label, icon_path) in agents_for_menu(&project, cx) {
+                            let forks_session = can_fork_session && agent == own_agent;
+                            let label = if forks_session {
+                                SharedString::from(format!("{label} (same session)"))
+                            } else {
+                                label
+                            };
+                            let thread = thread.clone();
+                            let conversation_view = conversation_view.clone();
+                            let workspace = workspace.clone();
+                            menu = menu.item(agent_menu_entry(label, icon_path).handler(
+                                move |window, cx| {
+                                    if forks_session {
+                                        fork_thread_at(
+                                            &thread,
+                                            entry_index,
+                                            agent.clone(),
+                                            workspace.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                    let Some(conversation_view) = conversation_view.upgrade()
+                                    else {
+                                        return;
+                                    };
+                                    let Some(source) =
+                                        ContinueSource::from_open_thread(&conversation_view, cx)
+                                    else {
+                                        return;
+                                    };
+                                    fork_into_agent(
+                                        workspace.clone(),
+                                        source,
+                                        &thread,
+                                        entry_index,
+                                        agent.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ));
+                        }
+                        menu
+                    },
+                ))
             })
             .into_any_element(),
     )
