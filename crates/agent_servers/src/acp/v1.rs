@@ -852,6 +852,46 @@ impl AcpConnection {
         session_directories_from_work_dirs(work_dirs, supports_additional_directories)
     }
 
+    /// Zzed: Droid announces itself with `_meta.factory` in its capabilities.
+    fn zzed_is_droid(&self) -> bool {
+        self.agent_capabilities
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.contains_key("factory"))
+    }
+
+    fn zzed_fork_session_with(
+        &self,
+        session_id: acp_v2::SessionId,
+        cursor_id: Option<acp_v2::CursorId>,
+        meta: Option<acp::Meta>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
+        let directories = match self.session_directories_from_work_dirs(&work_dirs) {
+            Ok(directories) => directories,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let zzed_caller = zzed_new_session_caller();
+        let request =
+            acp::ForkSessionRequest::new(acp::SessionId::new(session_id.0), directories.cwd)
+                .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)))
+                .additional_directories(directories.additional_directories)
+                .mcp_servers(self.mcp_servers_for_project(&project, &zzed_caller, cx))
+                .meta(meta);
+        let connection = self.connection.clone();
+        cx.spawn(async move |cx| {
+            let response = connection
+                .send_request(request)
+                .block_task()
+                .await
+                .map_err(map_acp_error)?;
+            cx.update(|cx| zzed_bind_caller(&zzed_caller, &response.session_id.0, cx));
+            Ok(acp_v2::SessionId::new(response.session_id.0))
+        })
+    }
+
     /// `caller` is the session id when it's known, else a `zzed_new_session_caller`.
     fn mcp_servers_for_project(
         &self,
@@ -1709,26 +1749,31 @@ impl AgentConnection for AcpConnection {
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<acp_v2::SessionId>> {
-        let directories = match self.session_directories_from_work_dirs(&work_dirs) {
-            Ok(directories) => directories,
-            Err(error) => return Task::ready(Err(error)),
-        };
-        let zzed_caller = zzed_new_session_caller();
-        let request =
-            acp::ForkSessionRequest::new(acp::SessionId::new(session_id.0), directories.cwd)
-                .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)))
-                .additional_directories(directories.additional_directories)
-                .mcp_servers(self.mcp_servers_for_project(&project, &zzed_caller, cx));
-        let connection = self.connection.clone();
-        cx.spawn(async move |cx| {
-            let response = connection
-                .send_request(request)
-                .block_task()
-                .await
-                .map_err(map_acp_error)?;
-            cx.update(|cx| zzed_bind_caller(&zzed_caller, &response.session_id.0, cx));
-            Ok(acp_v2::SessionId::new(response.session_id.0))
-        })
+        self.zzed_fork_session_with(session_id, cursor_id, None, project, work_dirs, cx)
+    }
+
+    fn zzed_supports_fork_through_message(&self) -> bool {
+        self.supports_fork_session() && self.zzed_is_droid()
+    }
+
+    fn zzed_fork_session_through_message(
+        &self,
+        session_id: acp_v2::SessionId,
+        message_id: String,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
+        if !self.zzed_supports_fork_through_message() {
+            return Task::ready(Err(anyhow!("this agent can't fork from a message")));
+        }
+        // Droid reads the fork point of JetBrains Air's `session/fork` extension and keeps
+        // the turn that holds this message.
+        let meta = acp::Meta::from_iter([(
+            "jetbrains".into(),
+            serde_json::json!({ "air": { "fork": { "version": 1, "messageId": message_id } } }),
+        )]);
+        self.zzed_fork_session_with(session_id, None, Some(meta), project, work_dirs, cx)
     }
 
     fn auth_methods(&self) -> &[acp_v2::AuthMethod] {

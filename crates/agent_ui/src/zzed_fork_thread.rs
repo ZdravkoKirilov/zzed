@@ -1,0 +1,138 @@
+//! Zzed: "Fork from here" at the end of each turn. The fork is a new chat holding the
+//! thread up to that turn; files are left as they are.
+//!
+//! Agents that announce fork cursors (Claude Code) fork at the cursor after the turn.
+//! Droid has no cursors but forks through the turn that holds one of its messages.
+
+use acp_thread::AcpThread;
+use agent_client_protocol::v2::schema as acp;
+use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
+use gpui::{
+    AnyElement, App, Entity, IntoElement as _, SharedString, TaskExt as _, WeakEntity, Window,
+};
+use ui::{IconButton, IconName, IconSize, Tooltip, prelude::*};
+use workspace::Workspace;
+
+use super::AgentPanel;
+use crate::{Agent, AgentThreadSource, ConversationView};
+
+enum ForkPoint {
+    Cursor(acp::CursorId),
+    AgentMessage(String),
+}
+
+fn fork_point(thread: &AcpThread, entry_index: usize) -> Option<ForkPoint> {
+    let connection = thread.connection();
+    if !connection.supports_fork_session() {
+        return None;
+    }
+    if let Some(cursor_id) = thread.zzed_fork_cursor_after(entry_index) {
+        return Some(ForkPoint::Cursor(cursor_id));
+    }
+    if connection.zzed_supports_fork_through_message() {
+        return thread
+            .zzed_turn_agent_message_id(entry_index)
+            .map(ForkPoint::AgentMessage);
+    }
+    None
+}
+
+/// The "Fork from here" button for the turn that ends at `entry_index`, when the agent
+/// can fork there.
+pub(crate) fn render_fork_button(
+    thread: &Entity<AcpThread>,
+    entry_index: usize,
+    conversation_view: &WeakEntity<ConversationView>,
+    workspace: &WeakEntity<Workspace>,
+    cx: &App,
+) -> Option<AnyElement> {
+    if !cx.has_flag::<AcpBetaFeatureFlag>() {
+        return None;
+    }
+    fork_point(thread.read(cx), entry_index)?;
+    let thread = thread.clone();
+    let conversation_view = conversation_view.clone();
+    let workspace = workspace.clone();
+    Some(
+        IconButton::new(("zzed-fork-from-here", entry_index), IconName::GitBranch)
+            .icon_size(IconSize::Small)
+            .icon_color(Color::Muted)
+            .tooltip(Tooltip::text("Fork Chat From Here"))
+            .on_click(move |_, window, cx| {
+                let Some(agent) = conversation_view
+                    .upgrade()
+                    .map(|view| view.read(cx).agent_key().clone())
+                else {
+                    return;
+                };
+                fork_thread_at(&thread, entry_index, agent, workspace.clone(), window, cx);
+            })
+            .into_any_element(),
+    )
+}
+
+pub(super) fn fork_thread_at(
+    thread: &Entity<AcpThread>,
+    entry_index: usize,
+    agent: Agent,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let thread = thread.read(cx);
+    let Some(fork_point) = fork_point(thread, entry_index) else {
+        return;
+    };
+    let connection = thread.connection().clone();
+    let session_id = thread.session_id().clone();
+    let project = thread.project().clone();
+    let work_dirs = thread
+        .work_dirs()
+        .cloned()
+        .unwrap_or_else(|| project.read(cx).default_path_list(cx));
+    let title = thread
+        .title()
+        .map(|title| SharedString::from(format!("{title} (fork)")));
+    let fork = match fork_point {
+        ForkPoint::Cursor(cursor_id) => {
+            connection.fork_session(session_id, Some(cursor_id), project, work_dirs.clone(), cx)
+        }
+        ForkPoint::AgentMessage(message_id) => connection.zzed_fork_session_through_message(
+            session_id,
+            message_id,
+            project,
+            work_dirs.clone(),
+            cx,
+        ),
+    };
+    window
+        .spawn(cx, async move |cx| {
+            let session_id = match fork.await {
+                Ok(session_id) => session_id,
+                Err(error) => {
+                    return workspace.update(cx, |workspace, cx| workspace.show_error(error, cx));
+                }
+            };
+            // Opening the fork reads the workspace, so it happens outside its update.
+            let panel = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_panel::<AgentPanel>(window, cx);
+                workspace.panel::<AgentPanel>(cx)
+            })?;
+            let Some(panel) = panel else {
+                return Ok(());
+            };
+            panel.update_in(cx, |panel, window, cx| {
+                panel.external_thread_by_session(
+                    agent,
+                    session_id,
+                    Some(work_dirs),
+                    title,
+                    true,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+            })
+        })
+        .detach_and_log_err(cx);
+}

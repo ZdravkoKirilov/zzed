@@ -12,6 +12,7 @@ pub mod notices;
 pub mod prompt_capabilities;
 pub mod subagents;
 mod zzed_external_edits;
+mod zzed_fork;
 mod zzed_transcript;
 pub use zzed_transcript::{ZZED_MAX_TRANSCRIPT_BYTES, zzed_live_thread};
 mod submission;
@@ -15363,6 +15364,69 @@ mod tests {
             // The agent has not echoed this prompt with an ID, so no cursor lies after it.
             thread.push_user_content_block(None, "Next".into(), cx);
             assert_eq!(thread.fork_cursor_at_end(), None);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_zzed_fork_points_after_an_earlier_turn(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let fork = || acp_v2::CursorCapabilities::new().fork(acp_v2::CursorForkCapabilities::new());
+        let after = |message_id| {
+            acp_v2::CursorAnchor::AgentMessage(acp_v2::CursorMessageAnchor::new(
+                message_id,
+                acp_v2::CursorAnchorPosition::After,
+            ))
+        };
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("first-reply").content(vec!["One".into()]),
+                    cx,
+                )
+                .expect("first reply");
+            thread.apply_cursor_update(
+                acp_v2::CursorUpdate::new("after-first")
+                    .capabilities(fork())
+                    .anchor(after("first-reply")),
+            );
+            let first_turn_end = thread.entries().len() - 1;
+
+            thread.push_user_content_block(None, "Next".into(), cx);
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("second-reply").content(vec!["Two".into()]),
+                    cx,
+                )
+                .expect("second reply");
+            thread.apply_cursor_update(
+                acp_v2::CursorUpdate::new("after-second")
+                    .capabilities(fork())
+                    .anchor(after("second-reply")),
+            );
+            let second_turn_end = thread.entries().len() - 1;
+
+            assert_eq!(
+                thread.zzed_fork_cursor_after(first_turn_end),
+                Some("after-first".into())
+            );
+            assert_eq!(
+                thread.zzed_fork_cursor_after(second_turn_end),
+                Some("after-second".into())
+            );
+            assert_eq!(
+                thread.zzed_turn_agent_message_id(first_turn_end).as_deref(),
+                Some("first-reply")
+            );
+            assert_eq!(
+                thread
+                    .zzed_turn_agent_message_id(second_turn_end)
+                    .as_deref(),
+                Some("second-reply")
+            );
+            // The user message alone has no agent message in its turn.
+            assert_eq!(thread.zzed_turn_agent_message_id(first_turn_end + 1), None);
+            assert_eq!(thread.zzed_fork_cursor_after(second_turn_end + 1), None);
         });
     }
 

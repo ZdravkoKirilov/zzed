@@ -225,6 +225,26 @@ pub trait AgentConnection {
         Task::ready(Err(anyhow::Error::msg("Forking sessions is not supported")))
     }
 
+    /// Zzed: whether `zzed_fork_session_through_message` can fork after any turn.
+    fn zzed_supports_fork_through_message(&self) -> bool {
+        false
+    }
+
+    /// Zzed: like `fork_session`, for agents without fork cursors that can still fork
+    /// through the turn holding `message_id`, an agent message id.
+    fn zzed_fork_session_through_message(
+        &self,
+        _session_id: acp_v2::SessionId,
+        _message_id: String,
+        _project: Entity<Project>,
+        _work_dirs: PathList,
+        _cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
+        Task::ready(Err(anyhow::Error::msg(
+            "Forking from a message is not supported",
+        )))
+    }
+
     /// Whether this agent supports showing session history.
     fn supports_session_history(&self) -> bool {
         self.supports_load_session() || self.supports_resume_session()
@@ -1077,6 +1097,7 @@ mod test_support {
         supports_receipt_submissions: bool,
         supports_retry: bool,
         supports_load_session: bool,
+        zzed_supports_fork_session: bool,
         supports_close_session: bool,
         announces_subagents: bool,
         close_sessions_on_release: bool,
@@ -1130,6 +1151,7 @@ mod test_support {
                 supports_receipt_submissions: false,
                 supports_retry: false,
                 supports_load_session: false,
+                zzed_supports_fork_session: false,
                 supports_close_session: false,
                 announces_subagents: false,
                 close_sessions_on_release: true,
@@ -1268,6 +1290,11 @@ mod test_support {
             permission_requests: HashMap<acp_v2::ToolCallId, PermissionOptions>,
         ) -> Self {
             self.permission_requests = permission_requests;
+            self
+        }
+
+        pub fn zzed_with_supports_fork_session(mut self, supports_fork_session: bool) -> Self {
+            self.zzed_supports_fork_session = supports_fork_session;
             self
         }
 
@@ -1441,6 +1468,10 @@ mod test_support {
 
         fn supports_load_session(&self) -> bool {
             self.supports_load_session
+        }
+
+        fn supports_fork_session(&self) -> bool {
+            self.zzed_supports_fork_session
         }
 
         fn supports_close_session(&self) -> bool {

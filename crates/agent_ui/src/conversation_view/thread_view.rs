@@ -8724,6 +8724,17 @@ impl ThreadView {
             })
             .flatten();
 
+        let fork_button = (!self.is_subagent()).then(|| {
+            crate::agent_panel::zzed_fork_thread::render_fork_button(
+                thread,
+                entry_ix,
+                &self.server_view,
+                &self.workspace,
+                cx,
+            )
+        });
+        let fork_button = fork_button.flatten();
+
         let separator_dots = || {
             Label::new("•")
                 .size(LabelSize::Small)
@@ -8756,6 +8767,7 @@ impl ThreadView {
             )
             .when_some(feedback_buttons, |this, buttons| this.child(buttons))
             .when_some(copy_response_button, |this, button| this.child(button))
+            .when_some(fork_button, |this, button| this.child(button))
             .child(scroll_to_recent_user_prompt)
             .when_some(scroll_to_top, |this, button| this.child(button))
             .into_any_element()
