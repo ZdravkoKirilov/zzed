@@ -386,10 +386,9 @@ pub(crate) fn fork_into_agent(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let transcript = thread
-        .read(cx)
-        .zzed_condensed_transcript_through(entry_index, usize::MAX, cx);
-    let blocks = continuation_blocks(&source, FORKED_FROM_THREAD, transcript);
+    let handover = thread.read(cx).zzed_fork_handover(entry_index, cx);
+    let mut blocks = continuation_blocks(&source, FORKED_FROM_THREAD, handover.transcript);
+    blocks.extend(handover.images);
     open_continuation(&workspace, blocks, agent, Place::Panel, window, cx);
 }
 
