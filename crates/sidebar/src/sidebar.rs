@@ -6938,44 +6938,16 @@ impl Sidebar {
                             });
                         }
 
-                        // Zzed: a link that pulls this thread into another chat.
-                        menu = menu.entry("Copy Thread Reference", None, {
-                            let session_id = session_id.clone();
-                            let title = markdown_title.clone().unwrap_or_default();
-                            move |_window, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    agent_ui::zzed_thread_reference::thread_reference_markdown(
-                                        session_id.clone(),
-                                        title.clone(),
-                                    ),
-                                ));
-                            }
-                        });
-
-                        if let Some(thread_workspace) = &thread_workspace {
-                            menu = agent_ui::zzed_thread_tab::extend_menu_with_continue(
-                                menu,
-                                &thread_workspace.downgrade(),
-                                Some(agent_ui::zzed_thread_tab::ContinueSource::from_history(
-                                    session_id.clone(),
-                                    markdown_title.clone().unwrap_or_default(),
-                                    agent_id.clone(),
-                                )),
-                                _cx,
-                            );
-                        }
-
-                        if let Some(thread_workspace) = thread_workspace.clone() {
-                            // Zzed: show this thread as a center tab.
-                            menu = menu.entry("Open in Tab", None, move |window, cx| {
-                                agent_ui::zzed_thread_tab::open_thread_in_tab(
-                                    &thread_workspace,
-                                    thread_id,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }
+                        // Zzed: Copy Thread Reference, Continue in New Chat and Open in Tab.
+                        menu = agent_ui::zzed_thread_tab::extend_sidebar_thread_menu(
+                            menu,
+                            thread_workspace.as_ref(),
+                            thread_id,
+                            session_id.clone(),
+                            markdown_title.clone().unwrap_or_default(),
+                            agent_id.clone(),
+                            _cx,
+                        );
 
                         menu.separator().entry("Archive Thread", None, {
                             let session_id = session_id.clone();

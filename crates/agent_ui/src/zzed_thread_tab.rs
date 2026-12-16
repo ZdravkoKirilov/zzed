@@ -485,6 +485,43 @@ pub fn activate_thread_tab(
     true
 }
 
+/// The sidebar thread menu's Zzed entries: Copy Thread Reference, then Continue in New Chat
+/// and Open in Tab when the thread's workspace is open.
+pub fn extend_sidebar_thread_menu(
+    mut menu: ContextMenu,
+    thread_workspace: Option<&Entity<Workspace>>,
+    thread_id: ThreadId,
+    session_id: agent_client_protocol::v2::schema::SessionId,
+    title: SharedString,
+    agent_id: AgentId,
+    cx: &App,
+) -> ContextMenu {
+    menu = menu.entry("Copy Thread Reference", None, {
+        let session_id = session_id.clone();
+        let title = title.clone();
+        move |_window, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                crate::zzed_thread_reference::thread_reference_markdown(
+                    session_id.clone(),
+                    title.clone(),
+                ),
+            ));
+        }
+    });
+    let Some(thread_workspace) = thread_workspace.cloned() else {
+        return menu;
+    };
+    menu = extend_menu_with_continue(
+        menu,
+        &thread_workspace.downgrade(),
+        Some(ContinueSource::from_history(session_id, title, agent_id)),
+        cx,
+    );
+    menu.entry("Open in Tab", None, move |window, cx| {
+        open_thread_in_tab(&thread_workspace, thread_id, window, cx);
+    })
+}
+
 /// Opens a thread from history (the sidebar's "Open in Tab") as a center tab,
 /// taking it from the agent panel when the panel holds it.
 pub fn open_thread_in_tab(

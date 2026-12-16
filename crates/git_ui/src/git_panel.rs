@@ -1,4 +1,6 @@
 mod branch_mode;
+// Zzed: the header's Refresh Git Status button.
+mod zzed_refresh;
 
 use git_ui_core::askpass_modal::AskPassModal;
 pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};
@@ -97,10 +99,10 @@ use strum::{IntoEnumIterator, VariantNames};
 use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{
-    ButtonLike, Checkbox, Chip, CommonAnimationExt, ContextMenu, ContextMenuEntry, Divider,
-    DocumentationSide, ElevationIndex, IndentGuideColors, KeyBinding, PopoverMenu,
-    PopoverMenuHandle, ProjectEmptyState, ScrollAxes, Scrollbars, SplitButton, Tab, TintColor,
-    Tooltip, WithScrollbar, prelude::*,
+    ButtonLike, Checkbox, Chip, ContextMenu, ContextMenuEntry, Divider, DocumentationSide,
+    ElevationIndex, IndentGuideColors, KeyBinding, PopoverMenu, PopoverMenuHandle,
+    ProjectEmptyState, ScrollAxes, Scrollbars, SplitButton, Tab, TintColor, Tooltip, WithScrollbar,
+    prelude::*,
 };
 use util::paths::PathStyle;
 use util::{ResultExt, TryFutureExt, markdown::MarkdownInlineCode, maybe, rel_path::RelPath};
@@ -6981,50 +6983,6 @@ impl GitPanel {
         path + file_name + depth * 2
     }
 
-    fn render_refresh_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.refreshing {
-            return h_flex()
-                .size_5()
-                .justify_center()
-                .child(
-                    Icon::new(IconName::RotateCw)
-                        .size(IconSize::Small)
-                        .color(Color::Muted)
-                        .with_rotate_animation(1),
-                )
-                .into_any_element();
-        }
-        IconButton::new("refresh-git-status", IconName::RotateCw)
-            .icon_size(IconSize::Small)
-            .tooltip(|_window, cx| Tooltip::for_action("Refresh Git Status", &git::Refresh, cx))
-            .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx)))
-            .into_any_element()
-    }
-
-    /// Runs `git::Refresh`'s rescan from the panel, spinning the button until it's done.
-    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refreshing {
-            return;
-        }
-        self.refreshing = true;
-        cx.notify();
-        let git_store = self.project.read(cx).git_store().clone();
-        let refresh = git_store.update(cx, |git_store, cx| git_store.refresh_repositories(cx));
-        // Keep the spinner up long enough to be seen when the rescan is instant.
-        let min_spin = cx.background_executor().timer(Duration::from_millis(400));
-        cx.spawn_in(window, async move |this, cx| {
-            let result = refresh.await;
-            min_spin.await;
-            this.update(cx, |this, cx| {
-                this.refreshing = false;
-                cx.notify();
-            })
-            .ok();
-            result
-        })
-        .detach_and_notify_err(self.workspace.clone(), window, cx);
-    }
-
     fn render_view_options_menu(&self, id: impl Into<ElementId>) -> impl IntoElement {
         let focus_handle = self.list_focus_handle.clone();
         // The branch list has a single section, so grouping doesn't apply.
@@ -11090,6 +11048,8 @@ mod tests {
 
     use super::*;
 
+    mod zzed_tests;
+
     fn init_test(cx: &mut gpui::TestAppContext) {
         zlog::init_test();
 
@@ -14879,63 +14839,6 @@ mod tests {
                 .expect("active_project_path should exist");
 
             assert_eq!(active_path.path, rel_path("untracked").into_arc());
-        });
-    }
-
-    #[gpui::test]
-    async fn test_open_diff_for_image_opens_image_diff(cx: &mut TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.background_executor.clone());
-        fs.insert_tree(
-            path!("/project"),
-            json!({
-                ".git": {},
-                "logo.gif": "GIF89a new",
-            }),
-        )
-        .await;
-        fs.set_head_and_index_for_repo(
-            path!("/project/.git").as_ref(),
-            &[("logo.gif", "GIF89a old".into())],
-        );
-
-        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
-        let window_handle =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = window_handle
-            .read_with(cx, |mw, _| mw.workspace().clone())
-            .unwrap();
-        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
-        let panel = workspace.update_in(cx, GitPanel::new);
-        cx.update(|_window, cx| {
-            SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings.git_panel.get_or_insert_default().group_by =
-                        Some(GitPanelGroupBy::None);
-                })
-            });
-        });
-        cx.update_window_entity(&panel, |panel, _, _| {
-            std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
-        })
-        .await;
-
-        panel.update_in(cx, |panel, window, cx| {
-            panel.selected_entry = panel
-                .entries
-                .iter()
-                .position(|entry| entry.status_entry().is_some());
-            panel.open_diff(&menu::Confirm, window, cx);
-        });
-        cx.run_until_parked();
-
-        workspace.update_in(cx, |workspace, _window, cx| {
-            assert!(workspace.item_of_type::<ProjectDiff>(cx).is_none());
-            let image_diff = workspace
-                .item_of_type::<ImageDiffView>(cx)
-                .expect("image diff should open");
-            assert_eq!(image_diff.read(cx).sides_loaded(), (true, true));
         });
     }
 
