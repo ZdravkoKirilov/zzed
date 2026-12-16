@@ -568,6 +568,49 @@ impl RemoteConnection for SshRemoteConnection {
         })
     }
 
+    fn zzed_mcp_forward(
+        &self,
+        local_socket: &std::path::Path,
+        remote_socket: &str,
+    ) -> Result<(CommandTemplate, String)> {
+        anyhow::ensure!(
+            !self.ssh_platform.os.is_windows(),
+            "Zed's coordination tools need a Unix remote host"
+        );
+        let remote_binary_path = self
+            .remote_binary_path
+            .as_ref()
+            .context("Remote binary path not set")?;
+        let home_dir = self
+            .ssh_home_dir
+            .as_deref()
+            .context("Remote home directory unknown")?;
+        let binary = format!(
+            "{}/{}",
+            home_dir.trim_end_matches('/'),
+            remote_binary_path.display(PathStyle::Unix)
+        );
+        let mut args = self.socket.ssh_command_options();
+        args.extend([
+            "-N".into(),
+            "-o".into(),
+            "StreamLocalBindUnlink=yes".into(),
+            "-o".into(),
+            "ExitOnForwardFailure=yes".into(),
+            "-R".into(),
+            format!("{remote_socket}:{}", local_socket.display()),
+        ]);
+        args.extend(self.socket.connection_options.ssh_destination_args());
+        Ok((
+            CommandTemplate {
+                program: "ssh".into(),
+                args,
+                env: self.socket.envs.clone(),
+            },
+            binary,
+        ))
+    }
+
     fn upload_directory(
         &self,
         src_path: PathBuf,

@@ -90,12 +90,16 @@ pub use zzed_continue_thread::{ContinueInNewThread, ContinueSource, extend_menu_
 
 #[path = "zzed_thread_target.rs"]
 mod zzed_thread_target;
+
+#[path = "zzed_coordination.rs"]
+mod zzed_coordination;
 pub(crate) use zzed_thread_target::route_selection_to_last_focused_tab;
 
 const PANEL_WAIT_INTERVAL: Duration = Duration::from_millis(100);
 const PANEL_WAIT_ATTEMPTS: usize = 300;
 
 pub(super) fn init(cx: &mut App) {
+    zzed_coordination::init(cx);
     cx.set_global(ZzedThreadTabRegistry::default());
     cx.set_global(LastFocusedThread::default());
     let ephemeral_ids = persistence::ZzedThreadTabDb::global(cx)

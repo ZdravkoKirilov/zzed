@@ -229,6 +229,12 @@ fn main() {
         return;
     }
 
+    #[cfg(unix)]
+    if let (Some(socket), Some(caller)) = (&args.zzed_mcp_bridge, &args.zzed_mcp_caller) {
+        askpass::zzed_mcp_bridge(socket, caller);
+        return;
+    }
+
     // `zed --crash-handler` Makes zed operate in minidump crash handler mode
     if let Some(socket) = &args.crash_handler {
         crashes::crash_server(socket.as_path(), paths::logs_dir().clone());
@@ -2243,6 +2249,17 @@ struct Args {
     #[cfg(not(target_os = "windows"))]
     #[arg(hide = true)]
     askpass: Option<String>,
+
+    /// Zzed: relays an agent's stdio MCP connection to Zed's coordination
+    /// tools at this socket.
+    #[arg(long, hide = true, requires = "zzed_mcp_caller")]
+    #[cfg(unix)]
+    zzed_mcp_bridge: Option<String>,
+
+    /// Zzed: the calling session, sent ahead of the relayed MCP messages.
+    #[arg(long, hide = true)]
+    #[cfg(unix)]
+    zzed_mcp_caller: Option<String>,
 
     #[arg(long, hide = true)]
     dump_all_actions: bool,

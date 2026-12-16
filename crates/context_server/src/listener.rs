@@ -211,14 +211,27 @@ impl McpServer {
             .detach();
 
         cx.spawn(async move |cx| {
+            let mut caller = None;
             while let Some(request) = incoming_rx.next().await {
                 let Some(request_id) = request.id.clone() else {
+                    if request.method == ZZED_CALLER_METHOD {
+                        caller = request
+                            .params
+                            .as_ref()
+                            .and_then(|params| {
+                                serde_json::from_str::<ZzedCallerParams>(params.get()).ok()
+                            })
+                            .map(|params| params.caller);
+                    }
                     continue;
                 };
 
                 if request.method == CallTool::METHOD {
-                    Self::handle_call_tool(request_id, request.params, &tools, &outgoing_tx, cx)
-                        .await;
+                    let params = match &caller {
+                        Some(caller) => with_zzed_caller(request.params, caller),
+                        None => request.params,
+                    };
+                    Self::handle_call_tool(request_id, params, &tools, &outgoing_tx, cx).await;
                 } else if request.method == ListTools::METHOD {
                     Self::handle_list_tools(request_id, &tools, &outgoing_tx);
                 } else if let Some(handler) = handlers.borrow().get(&request.method.as_ref()) {
@@ -397,6 +410,37 @@ impl McpServer {
         }
         Ok(())
     }
+}
+
+/// Zzed: the notification a bridge sends first to name the session it serves
+/// (see `askpass::zzed_mcp_bridge`).
+const ZZED_CALLER_METHOD: &str = "zzed/caller";
+
+/// The tool argument that carries the caller into a tool's input. Tools that
+/// want it declare a field by this name; it isn't part of any schema.
+pub const ZZED_CALLER_ARGUMENT: &str = "zzed_caller";
+
+#[derive(Deserialize)]
+struct ZzedCallerParams {
+    caller: String,
+}
+
+fn with_zzed_caller(params: Option<Box<RawValue>>, caller: &str) -> Option<Box<RawValue>> {
+    let Some(mut value) = params
+        .as_ref()
+        .and_then(|params| serde_json::from_str::<serde_json::Value>(params.get()).ok())
+    else {
+        return params;
+    };
+    if let Some(arguments) = value
+        .get_mut("arguments")
+        .and_then(|arguments| arguments.as_object_mut())
+    {
+        arguments.insert(ZZED_CALLER_ARGUMENT.into(), json!(caller));
+    } else if let Some(params) = value.as_object_mut() {
+        params.insert("arguments".into(), json!({ ZZED_CALLER_ARGUMENT: caller }));
+    }
+    serde_json::value::to_raw_value(&value).ok().or(params)
 }
 
 pub trait McpServerTool {

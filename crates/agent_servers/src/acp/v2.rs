@@ -5,7 +5,8 @@ use super::{
     UnsupportedVersion, apply_v2_session_notification, close_undelivered_session,
     drain_foreground_queue, enqueue_notification, first_class_terminal_auth_task,
     is_disconnect_error, is_resource_not_found, map_acp_error, mcp_configurations_for_project,
-    runtime, transport, with_v2_client_ingress, work_dirs_from_session_info,
+    runtime, transport, with_v2_client_ingress, work_dirs_from_session_info, zzed_bind_caller,
+    zzed_new_session_caller,
 };
 use acp_thread::{
     AcpThread, AgentConnection, AgentSessionConfigOptions, AgentSessionInfo, AgentSessionList,
@@ -1029,7 +1030,7 @@ impl AcpV2Connection {
         }
         let path_style = project.read(cx).path_style(cx);
         let context = match self.session_context(
-            mcp_configurations_for_project(&project, cx),
+            mcp_configurations_for_project(&project, &session_id.0, cx),
             &work_dirs,
             |path| path_style.is_absolute(path),
         ) {
@@ -1380,8 +1381,9 @@ impl AgentConnection for AcpV2Connection {
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
         let path_style = project.read(cx).path_style(cx);
+        let zzed_caller = zzed_new_session_caller();
         let context = match self.session_context(
-            mcp_configurations_for_project(&project, cx),
+            mcp_configurations_for_project(&project, &zzed_caller, cx),
             &work_dirs,
             |path| path_style.is_absolute(path),
         ) {
@@ -1446,6 +1448,7 @@ impl AgentConnection for AcpV2Connection {
                         }
                     };
                     let thread = cx.update(|cx| {
+                        zzed_bind_caller(&zzed_caller, &session_id.0, cx);
                         this.create_session_thread(session_id.clone(), project, context, None, cx)
                     })?;
                     let result = (|| {

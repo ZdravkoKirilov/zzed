@@ -97,6 +97,13 @@ pub enum Commands {
     },
     #[cfg(unix)]
     Exec,
+    /// Zzed: relays an agent's stdio MCP connection to Zed's coordination
+    /// tools, through a socket forwarded back to the client over SSH.
+    #[cfg(unix)]
+    ZzedMcpBridge {
+        socket: String,
+        caller: String,
+    },
 }
 
 pub fn run(command: Commands) -> anyhow::Result<()> {
@@ -123,6 +130,11 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
         } => execute_proxy(identifier, reconnect).context("running proxy on the remote server"),
         #[cfg(unix)]
         Commands::Exec => execute_command(),
+        #[cfg(unix)]
+        Commands::ZzedMcpBridge { socket, caller } => {
+            askpass::zzed_mcp_bridge(&socket, &caller);
+            Ok(())
+        }
         Commands::Tcp {
             address,
             timeout,

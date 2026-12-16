@@ -8,6 +8,7 @@ use super::{
     handle_elicitation, handle_v2_complete_elicitation, map_acp_error,
     mcp_configurations_for_project, respond_err, respond_result, runtime, session_thread,
     terminal_auth_task_id, transport, with_v2_client_ingress, work_dirs_from_session_info,
+    zzed_bind_caller, zzed_new_session_caller,
 };
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
@@ -1405,7 +1406,8 @@ impl AgentConnection for AcpConnection {
             Err(error) => return Task::ready(Err(error)),
         };
         let name = self.id.0.clone();
-        let mcp_servers = mcp_servers_for_project(&project, cx);
+        let zzed_caller = zzed_new_session_caller();
+        let mcp_servers = mcp_servers_for_project(&project, &zzed_caller, cx);
         let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
 
         cx.spawn(async move |cx| {
@@ -1544,6 +1546,7 @@ impl AgentConnection for AcpConnection {
             });
 
             cx.update(|cx| {
+                zzed_bind_caller(&zzed_caller, &session_id.0, cx);
                 self.register_session(
                     session_id,
                     &thread,
@@ -1598,7 +1601,7 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = mcp_servers_for_project(&project, cx);
+        let mcp_servers = mcp_servers_for_project(&project, &session_id.0, cx);
         self.open_or_create_session(
             session_id,
             project,
@@ -1642,7 +1645,7 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = mcp_servers_for_project(&project, cx);
+        let mcp_servers = mcp_servers_for_project(&project, &session_id.0, cx);
         self.open_or_create_session(
             session_id,
             project,
@@ -10187,8 +10190,12 @@ exit 7
     }
 }
 
-fn mcp_servers_for_project(project: &Entity<Project>, cx: &App) -> Vec<acp::McpServer> {
-    mcp_configurations_for_project(project, cx)
+fn mcp_servers_for_project(
+    project: &Entity<Project>,
+    caller: &str,
+    cx: &App,
+) -> Vec<acp::McpServer> {
+    mcp_configurations_for_project(project, caller, cx)
         .into_iter()
         .map(|(name, configuration)| match &*configuration {
             project::context_server_store::ContextServerConfiguration::Custom {

@@ -1048,6 +1048,16 @@ impl RemoteClient {
         connection.tcp_proxy_commands(address, timeout, program, args)
     }
 
+    pub fn zzed_mcp_forward(
+        &self,
+        local_socket: &std::path::Path,
+        remote_socket: &str,
+    ) -> Result<(CommandTemplate, String)> {
+        self.remote_connection()
+            .context("no remote connection")?
+            .zzed_mcp_forward(local_socket, remote_socket)
+    }
+
     pub fn build_forward_ports_command(
         &self,
         forwards: Vec<(u16, String, u16)>,
@@ -1572,6 +1582,18 @@ pub trait RemoteConnection: Send + Sync {
         &self,
         forwards: Vec<(u16, String, u16)>,
     ) -> Result<CommandTemplate>;
+    /// Zzed: a command that forwards `remote_socket` on the remote host back
+    /// to `local_socket` here, and the absolute path of the remote server
+    /// binary, whose `zzed-mcp-bridge` command connects to that socket.
+    fn zzed_mcp_forward(
+        &self,
+        _local_socket: &std::path::Path,
+        _remote_socket: &str,
+    ) -> Result<(CommandTemplate, String)> {
+        Err(anyhow!(
+            "Zed's coordination tools aren't available over this kind of remote connection"
+        ))
+    }
     fn connection_options(&self) -> RemoteConnectionOptions;
     fn path_style(&self) -> PathStyle;
     /// The remote platform (OS and architecture), detected during connection setup.

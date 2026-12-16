@@ -51,10 +51,47 @@ use util::path_list::PathList;
 
 const EXIT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Zzed: an MCP server that every ACP session gets on top of the configured
+/// ones: Zed's coordination tools, implemented in agent_ui, which this crate
+/// can't depend on.
+pub trait ZzedSessionMcpServer {
+    /// The server's name and configuration for a session of `project`. The
+    /// configuration carries `caller`, which the server sees with each call.
+    fn configuration(
+        &self,
+        project: &Entity<Project>,
+        caller: &str,
+        cx: &App,
+    ) -> Option<(String, Arc<ContextServerConfiguration>)>;
+
+    /// A new session's id became known, for the caller it was created with.
+    fn bind_caller(&self, caller: &str, session_id: &str, cx: &App);
+}
+
+pub struct ZzedSessionMcpServerGlobal(pub Rc<dyn ZzedSessionMcpServer>);
+
+impl gpui::Global for ZzedSessionMcpServerGlobal {}
+
+/// A caller for a session whose id isn't known yet; see `zzed_bind_caller`.
+fn zzed_new_session_caller() -> String {
+    format!("new-session-{}", uuid::Uuid::new_v4())
+}
+
+fn zzed_bind_caller(caller: &str, session_id: &str, cx: &App) {
+    if let Some(server) = cx.try_global::<ZzedSessionMcpServerGlobal>() {
+        server.0.bind_caller(caller, session_id, cx);
+    }
+}
+
+/// `caller` is the session id when it's known, else a `zzed_new_session_caller`.
 fn mcp_configurations_for_project(
     project: &Entity<Project>,
+    caller: &str,
     cx: &App,
 ) -> Vec<(String, Arc<ContextServerConfiguration>)> {
+    let zzed_server = cx
+        .try_global::<ZzedSessionMcpServerGlobal>()
+        .and_then(|server| server.0.configuration(project, caller, cx));
     let store = project.read(cx).context_server_store().read(cx);
     let is_local = project.read(cx).is_local();
     store
@@ -72,6 +109,7 @@ fn mcp_configurations_for_project(
                 _ => Some((id.0.to_string(), configuration)),
             }
         })
+        .chain(zzed_server)
         .collect()
 }
 
