@@ -9,8 +9,8 @@
 //! This module closes that gap:
 //!
 //! 1. When an edit tool call starts, we work out which files it touches (from `locations`,
-//!    the ACP `diff` content, a unified diff or apply_patch text in the tool's input or
-//!    output, or a path in the raw input).
+//!    the ACP `diff` content (v1 old/new text, or a v2 patch), a unified diff or apply_patch
+//!    text in the tool's input or output, or a path in the raw input).
 //! 2. We open each file and tell the action log "an agent is editing this". Until the call
 //!    finishes, every change to that buffer counts as the agent's.
 //! 3. When the call finishes, we reload the buffer from disk (the watcher may be slower than
@@ -516,12 +516,23 @@ fn edited_paths(call: &ToolCall, cx: &App) -> Vec<PathBuf> {
 fn edit_pairs(call: &ToolCall, path: &PathBuf, cx: &App) -> Vec<(Option<String>, String)> {
     // A patch's hunks are each found in the file on their own. The diff cards we build from
     // a patch join its hunks, so they wouldn't be; use the hunks instead.
-    let hunks = patch_files(call, cx)
-        .into_iter()
-        .filter(|file| &file.path == path && file.kind == PatchFileKind::Update)
-        .flat_map(|file| file.hunks)
-        .map(|hunk| (Some(hunk.old), hunk.new))
-        .collect::<Vec<_>>();
+    let mut hunks = Vec::new();
+    for file in patch_files(call, cx) {
+        if &file.path != path {
+            continue;
+        }
+        match file.kind {
+            PatchFileKind::Update => hunks.extend(
+                file.hunks
+                    .into_iter()
+                    .map(|hunk| (Some(hunk.old), hunk.new)),
+            ),
+            PatchFileKind::Add => {
+                hunks.push((None, file.hunks.into_iter().map(|hunk| hunk.new).collect()))
+            }
+            PatchFileKind::Delete => {}
+        }
+    }
     if !hunks.is_empty() {
         return hunks;
     }
@@ -545,9 +556,22 @@ fn content_text(content: &ToolCallContent, cx: &App) -> Option<String> {
     }
 }
 
-/// The files a tool call's patch text changes: a unified diff or apply_patch text in its
-/// output (plain, or in a JSON result with a `files` list) or in its input.
+/// The files a tool call's patch text changes: an ACP v2 diff (Claude Code sends these over
+/// ACP v2), or a unified diff or apply_patch text in its output (plain, or in a JSON result
+/// with a `files` list) or in its input.
 fn patch_files(call: &ToolCall, cx: &App) -> Vec<PatchFile> {
+    let v2_files = call
+        .content()
+        .iter()
+        .filter_map(|content| match content {
+            ToolCallContent::DiffPatch { source, .. } => Some(v2_diff_files(source)),
+            _ => None,
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    if !v2_files.is_empty() {
+        return v2_files;
+    }
     // The output describes what really happened, so prefer it to the input.
     if let Some(output) = call.raw_output.as_ref() {
         let files = patch_files_in_value(output);
@@ -577,6 +601,46 @@ fn patch_files(call: &ToolCall, cx: &App) -> Vec<PatchFile> {
         .map(parse_patch)
         .find(|files| !files.is_empty())
         .unwrap_or_default()
+}
+
+/// The files an ACP v2 diff changes. Its structured changes give the absolute paths; its
+/// patch text (if any) gives the hunks, but names files relative to the repository
+/// (`a/src/main.rs`), so match them by suffix.
+fn v2_diff_files(diff: &acp_v2::Diff) -> Vec<PatchFile> {
+    let mut patched = diff
+        .patch
+        .as_ref()
+        .map(|patch| parse_patch(&patch.text))
+        .unwrap_or_default();
+    let single_file = diff.changes.len() == 1 && patched.len() == 1;
+    let mut files = Vec::new();
+    for change in &diff.changes {
+        let (path, kind) = match &change.operation {
+            acp_v2::DiffChangeOperation::Add(change) => (&change.path.0, PatchFileKind::Add),
+            acp_v2::DiffChangeOperation::Modify(change) => (&change.path.0, PatchFileKind::Update),
+            acp_v2::DiffChangeOperation::Delete(change) => (&change.path.0, PatchFileKind::Delete),
+            acp_v2::DiffChangeOperation::Move(change)
+            | acp_v2::DiffChangeOperation::Copy(change) => (&change.path.0, PatchFileKind::Update),
+            _ => continue,
+        };
+        let patched_ix = if single_file {
+            Some(0)
+        } else {
+            patched.iter().position(|file| {
+                (file.path.is_absolute() && &file.path == path)
+                    || (!file.path.as_os_str().is_empty() && path.ends_with(&file.path))
+            })
+        };
+        let hunks = patched_ix
+            .map(|ix| patched.remove(ix).hunks)
+            .unwrap_or_default();
+        files.push(PatchFile {
+            path: path.clone(),
+            kind,
+            hunks,
+        });
+    }
+    files
 }
 
 fn patch_files_in_value(value: &serde_json::Value) -> Vec<PatchFile> {
@@ -964,6 +1028,48 @@ mod tests {
         assert_eq!(files[0].path, PathBuf::from("/repo/new.txt"));
         assert_eq!(files[0].kind, PatchFileKind::Add);
         assert_eq!(files[0].hunks[0].new, "hello\n");
+    }
+
+    #[test]
+    fn reads_acp_v2_diffs() {
+        let path = "/home/gosho/projects/worktrees/awe-labs/pearl-coral/awe-labs/apps/codashi/app/routes/use-analysis-result-tracking.ts";
+        let modified = acp_v2::Diff::new(vec![acp_v2::DiffChange::modify(PathBuf::from(path))])
+            .with_patch(acp_v2::DiffPatch::new(
+                "diff --git a/apps/codashi/app/routes/use-analysis-result-tracking.ts b/apps/codashi/app/routes/use-analysis-result-tracking.ts\n--- a/apps/codashi/app/routes/use-analysis-result-tracking.ts\n+++ b/apps/codashi/app/routes/use-analysis-result-tracking.ts\n@@ -56,3 +56,3 @@\n   // comment\n-  const properties = {\n+  const isFirst = true;\n } else {\n",
+            ));
+        let files = v2_diff_files(&modified);
+        assert_eq!(
+            files,
+            vec![PatchFile {
+                path: PathBuf::from(path),
+                kind: PatchFileKind::Update,
+                hunks: vec![Hunk {
+                    old: "  // comment\n  const properties = {\n} else {\n".into(),
+                    new: "  // comment\n  const isFirst = true;\n} else {\n".into(),
+                }],
+            }]
+        );
+
+        // Several files: hunks go to the change whose path ends with the patch's path.
+        let several = acp_v2::Diff::new(vec![
+            acp_v2::DiffChange::add(PathBuf::from("/repo/src/new.rs")),
+            acp_v2::DiffChange::modify(PathBuf::from("/repo/src/main.rs")),
+        ])
+        .with_patch(acp_v2::DiffPatch::new(
+            "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old\n+new\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1 @@\n+hello\n",
+        ));
+        let files = v2_diff_files(&several);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, PathBuf::from("/repo/src/new.rs"));
+        assert_eq!(files[0].kind, PatchFileKind::Add);
+        assert_eq!(files[0].hunks[0].new, "hello\n");
+        assert_eq!(files[1].path, PathBuf::from("/repo/src/main.rs"));
+        assert_eq!(files[1].hunks[0].old, "old\n");
+        assert_eq!(files[1].hunks[0].new, "new\n");
+
+        // No patch text: the paths are still known.
+        let bare = acp_v2::Diff::new(vec![acp_v2::DiffChange::modify(PathBuf::from(path))]);
+        assert_eq!(v2_diff_files(&bare)[0].path, PathBuf::from(path));
     }
 
     #[test]
