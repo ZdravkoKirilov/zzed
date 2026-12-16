@@ -7934,32 +7934,39 @@ impl Sidebar {
         let is_archive = matches!(self.view, SidebarView::Archive(..));
         let on_right = self.side(cx) == SidebarSide::Right;
 
+        let history_button = IconButton::new("history", IconName::Clock)
+            .icon_size(IconSize::Small)
+            .toggle_state(is_archive)
+            .tooltip(move |_, cx| {
+                let label = if is_archive {
+                    "Hide Thread History"
+                } else {
+                    "Show Thread History"
+                };
+                Tooltip::for_action(label, &ToggleThreadHistory, cx)
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_archive(&ToggleThreadHistory, window, cx);
+            }));
+
+        // Zzed: every button sits at the start of the bar, so on the right side the
+        // order is reversed rather than the row, which would push them to the end.
+        let mut buttons = vec![
+            self.render_sidebar_toggle_button(cx).into_any_element(),
+            history_button.into_any_element(),
+            zzed_worktree_filter::render_toggle(cx).into_any_element(),
+            self.render_recent_projects_button(cx).into_any_element(),
+        ];
+        if on_right {
+            buttons.reverse();
+        }
+
         h_flex()
             .p_1()
             .gap_1()
-            .when(on_right, |this| this.flex_row_reverse())
             .border_t_1()
             .border_color(cx.theme().colors().border)
-            .child(self.render_sidebar_toggle_button(cx))
-            .child(
-                IconButton::new("history", IconName::Clock)
-                    .icon_size(IconSize::Small)
-                    .toggle_state(is_archive)
-                    .tooltip(move |_, cx| {
-                        let label = if is_archive {
-                            "Hide Thread History"
-                        } else {
-                            "Show Thread History"
-                        };
-                        Tooltip::for_action(label, &ToggleThreadHistory, cx)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_archive(&ToggleThreadHistory, window, cx);
-                    })),
-            )
-            .child(zzed_worktree_filter::render_toggle(cx))
-            .child(div().flex_1())
-            .child(self.render_recent_projects_button(cx))
+            .children(buttons)
     }
 
     fn active_workspace(&self, cx: &App) -> Option<Entity<Workspace>> {
