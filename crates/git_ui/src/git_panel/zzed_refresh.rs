@@ -28,6 +28,7 @@ impl GitPanel {
             return;
         }
         self.refreshing = true;
+        self.zzed_fetch_pull_request(cx);
         cx.notify();
         let git_store = self.project.read(cx).git_store().clone();
         let refresh = git_store.update(cx, |git_store, cx| git_store.refresh_repositories(cx));

@@ -24,6 +24,36 @@ pub(crate) struct LinkedPullRequest {
     pub viewed: HashMap<String, bool>,
 }
 
+/// The GitHub repositories (origin, then upstream) and the remote branch name
+/// that a pull request for the repository's current branch would have.
+pub(crate) fn github_target(
+    repository: &project::git_store::Repository,
+) -> (Vec<GitHubRepo>, Option<String>) {
+    let repos = [
+        &repository.remote_origin_url,
+        &repository.remote_upstream_url,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|url| github_repo_from_url(url))
+    .fold(Vec::new(), |mut repos, repo| {
+        if !repos.contains(&repo) {
+            repos.push(repo);
+        }
+        repos
+    });
+    let branch = repository.branch.as_ref().map(|branch| {
+        branch
+            .upstream
+            .as_ref()
+            .and_then(|upstream| upstream.ref_name.strip_prefix("refs/remotes/"))
+            .and_then(|remote_branch| remote_branch.split_once('/'))
+            .map(|(_, name)| name.to_string())
+            .unwrap_or_else(|| branch.name().to_string())
+    });
+    (repos, branch)
+}
+
 pub(crate) fn github_repo_from_url(url: &str) -> Option<GitHubRepo> {
     let url = url.trim();
     let rest = url
@@ -157,7 +187,7 @@ pub(crate) async fn set_file_viewed(
     Ok(())
 }
 
-async fn graphql(query: &str, variables: &[(&str, String)]) -> Result<Value> {
+pub(crate) async fn graphql(query: &str, variables: &[(&str, String)]) -> Result<Value> {
     let mut command = util::command::new_command("gh");
     command.args(["api", "graphql", "-f"]);
     command.arg(format!("query={query}"));

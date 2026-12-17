@@ -299,26 +299,9 @@ impl DiffMultibuffer {
             self.zzed_review.key = key;
         }
 
-        let repo = repo.read(cx);
-        self.zzed_review.github_repos = [&repo.remote_origin_url, &repo.remote_upstream_url]
-            .into_iter()
-            .flatten()
-            .filter_map(|url| zzed_github_viewed::github_repo_from_url(url))
-            .fold(Vec::new(), |mut repos, repo| {
-                if !repos.contains(&repo) {
-                    repos.push(repo);
-                }
-                repos
-            });
-        self.zzed_review.github_branch = repo.branch.as_ref().map(|branch| {
-            branch
-                .upstream
-                .as_ref()
-                .and_then(|upstream| upstream.ref_name.strip_prefix("refs/remotes/"))
-                .and_then(|remote_branch| remote_branch.split_once('/'))
-                .map(|(_, name)| name.to_string())
-                .unwrap_or_else(|| branch.name().to_string())
-        });
+        let (github_repos, github_branch) = zzed_github_viewed::github_target(repo.read(cx));
+        self.zzed_review.github_repos = github_repos;
+        self.zzed_review.github_branch = github_branch;
 
         let is_stale = self
             .zzed_review

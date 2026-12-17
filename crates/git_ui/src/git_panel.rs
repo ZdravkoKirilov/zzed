@@ -1,6 +1,8 @@
 mod branch_mode;
 // Zzed: the header's Refresh Git Status button.
 mod zzed_refresh;
+// Zzed: the branch's GitHub pull request, its checks and merge actions.
+mod zzed_pull_request;
 
 use git_ui_core::askpass_modal::AskPassModal;
 pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};
@@ -1313,6 +1315,7 @@ pub struct GitPanel {
     add_coauthors: bool,
     generate_commit_message_task: Option<Task<Option<()>>>,
     refreshing: bool,
+    zzed_pull_request: zzed_pull_request::ZzedPullRequest, // Zzed
     entries: Vec<GitListEntry>,
     collapsed_sections: HashSet<Section>,
     view_mode: GitPanelViewMode,
@@ -1766,6 +1769,7 @@ impl GitPanel {
                 add_coauthors: true,
                 generate_commit_message_task: None,
                 refreshing: false,
+                zzed_pull_request: Default::default(), // Zzed
                 entries: Vec::new(),
                 collapsed_sections: HashSet::default(),
                 view_mode: GitPanelViewMode::from_settings(cx),
@@ -5953,6 +5957,7 @@ impl GitPanel {
     }
 
     fn schedule_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.zzed_sync_pull_request(cx); // Zzed
         let new_active_repository = self.project.read(cx).active_repository(cx);
         let active_repository_changed = self.active_repository.as_ref().map(Entity::entity_id)
             != new_active_repository.as_ref().map(Entity::entity_id);
@@ -7626,6 +7631,7 @@ impl GitPanel {
                 head_commit,
                 Some(git_panel),
             ))
+            .children(self.zzed_render_pull_request(cx)) // Zzed
             .when(title_exceeds_limit, |this| {
                 this.child(
                     h_flex()
