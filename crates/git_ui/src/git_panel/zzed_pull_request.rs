@@ -130,6 +130,8 @@ struct PullRequest {
     can_disable_auto_merge: bool,
     /// Write access to the repository; without it GitHub refuses every action here.
     viewer_can_write: bool,
+    /// The repository's "Allow auto-merge" setting, off by default on GitHub.
+    auto_merge_allowed: bool,
     allowed_methods: Vec<MergeMethod>,
     default_method: MergeMethod,
     checks: Vec<Check>,
@@ -178,8 +180,19 @@ impl PullRequest {
             "DIRTY" => Err(format!("Resolve the conflicts with {} first", self.base_branch).into()),
             "BEHIND" => Ok(PullRequestAction::UpdateBranch),
             _ if self.can_enable_auto_merge => Ok(PullRequestAction::EnableAutoMerge(method)),
+            _ if !self.auto_merge_allowed => Err(format!(
+                "{}. Auto-merge is turned off for this repository.",
+                self.blocked_reason()
+            )
+            .into()),
             _ => Err(self.blocked_reason()),
         }
+    }
+
+    /// `https://github.com/owner/repo/settings`, from the pull request's URL.
+    fn repository_settings_url(&self) -> Option<String> {
+        let (repository_url, _) = self.url.rsplit_once("/pull/")?;
+        Some(format!("{repository_url}/settings#merge-button-settings"))
     }
 
     fn blocked_reason(&self) -> SharedString {
@@ -800,6 +813,24 @@ fn add_actions(
             None,
             run(PullRequestAction::EnableAutoMerge(method)),
         );
+    } else if !pull_request.auto_merge_allowed {
+        // GitHub only offers auto-merge once the repository allows it, so
+        // point at the setting instead of leaving the option missing.
+        let settings_url = pull_request.repository_settings_url();
+        menu = menu.item(
+            ContextMenuEntry::new("Enable Auto-merge")
+                .disabled(true)
+                .documentation_aside(DocumentationSide::Left, |_| {
+                    Label::new("Auto-merge is turned off for this repository.").into_any_element()
+                }),
+        );
+        if let Some(settings_url) = settings_url {
+            menu = menu.entry(
+                "Allow Auto-merge in Repository Settings…",
+                None,
+                move |_, cx| cx.open_url(&settings_url),
+            );
+        }
     }
     if pull_request.merge_state == "BEHIND" {
         menu = menu.entry(
@@ -992,7 +1023,7 @@ async fn find_pull_request(key: &LookupKey) -> Result<LookupStatus> {
         repository(owner: $owner, name: $name) {
             defaultBranchRef { name }
             mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed
-            viewerDefaultMergeMethod viewerPermission
+            viewerDefaultMergeMethod viewerPermission autoMergeAllowed
             pullRequests(headRefName: $branch, states: [OPEN, MERGED, CLOSED], first: 10,
                          orderBy: {field: UPDATED_AT, direction: DESC}) {
                 nodes {
@@ -1110,6 +1141,7 @@ fn pick_pull_request(repository: &Value, local_head: Option<&str>) -> Result<Opt
             .and_then(MergeMethod::from_api),
         can_enable_auto_merge: node["viewerCanEnableAutoMerge"].as_bool() == Some(true),
         can_disable_auto_merge: node["viewerCanDisableAutoMerge"].as_bool() == Some(true),
+        auto_merge_allowed: repository["autoMergeAllowed"].as_bool() == Some(true),
         viewer_can_write: matches!(
             repository["viewerPermission"].as_str(),
             Some("WRITE" | "MAINTAIN" | "ADMIN")
@@ -1223,6 +1255,7 @@ mod tests {
             "rebaseMergeAllowed": false,
             "viewerDefaultMergeMethod": "SQUASH",
             "viewerPermission": "ADMIN",
+            "autoMergeAllowed": true,
             "pullRequests": { "nodes": nodes },
         })
     }
