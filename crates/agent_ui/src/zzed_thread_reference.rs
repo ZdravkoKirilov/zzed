@@ -180,6 +180,19 @@ pub(crate) fn thread_belongs_to_project(
             || metadata.folder_paths() == key.path_list())
 }
 
+/// Whether a thread was started in the same worktree folders as `project`.
+/// The @ menu lists only these, so threads from sibling git worktrees of the
+/// same repository stay out of it.
+pub(crate) fn thread_in_same_worktree(
+    metadata: &ThreadMetadata,
+    project: &Entity<Project>,
+    cx: &App,
+) -> bool {
+    let project = project.read(cx);
+    metadata.matches_remote_connection(project.remote_connection_options(cx))
+        && metadata.folder_paths() == project.worktree_paths(cx).folder_path_list()
+}
+
 async fn load_transcript(
     connection: futures::future::Shared<
         Task<Result<crate::agent_connection_store::AgentConnectedState, acp_thread::LoadError>>,

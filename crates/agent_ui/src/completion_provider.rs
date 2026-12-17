@@ -2134,7 +2134,7 @@ pub(crate) fn search_symbols(
     })
 }
 
-// Zzed: every agent's threads in this project, not just the native agent's.
+// Zzed: every agent's threads in this worktree, not just the native agent's.
 // Mentioning one sends its condensed transcript (see `zzed_thread_reference`).
 fn collect_session_matches(
     project: &Entity<Project>,
@@ -2152,7 +2152,7 @@ fn collect_session_matches(
             !metadata.archived
                 && metadata.session_id.is_some()
                 && metadata.session_id != own_session
-                && crate::zzed_thread_reference::thread_belongs_to_project(metadata, project, cx)
+                && crate::zzed_thread_reference::thread_in_same_worktree(metadata, project, cx)
         })
         .collect();
     entries.sort_by_key(|metadata| Reverse(metadata.updated_at));
