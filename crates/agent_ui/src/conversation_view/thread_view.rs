@@ -62,6 +62,7 @@ use super::subagent_card::{
 use super::*;
 
 mod zzed_thread_view;
+mod zzed_subagent_strip; // Zzed
 mod zzed_tool_output;
 
 /// How a parent's view names a subagent. An ACP parent's own title for the subagent
@@ -5755,6 +5756,7 @@ impl ThreadView {
                     .flex_grow_0()
                     .justify_between()
                     .gap_2()
+                    .children(self.zzed_render_subagent_strip(cx)) // Zzed
                     .child(
                         v_flex()
                             .relative()

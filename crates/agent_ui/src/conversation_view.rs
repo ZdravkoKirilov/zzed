@@ -4427,6 +4427,7 @@ fn plan_label_markdown_style(
 #[cfg(test)]
 pub(crate) mod tests {
     mod zzed_tests;
+    mod zzed_subagent_strip_tests; // Zzed
 
     use acp_thread::{ClientUserMessageId, StubAgentConnection};
     use action_log::ActionLog;
