@@ -2,7 +2,7 @@ mod branch_mode;
 // Zzed: the header's Refresh Git Status button.
 mod zzed_refresh;
 // Zzed: the branch's GitHub pull request, its checks and merge actions.
-mod zzed_pull_request;
+pub mod zzed_pull_request;
 
 use git_ui_core::askpass_modal::AskPassModal;
 pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};

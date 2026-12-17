@@ -622,33 +622,19 @@ impl GitPanel {
                 .anchor(Anchor::BottomRight)
                 .menu(move |window, cx| {
                     let checks = checks.clone();
-                    Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                        menu = menu.header("Checks");
-                        for check in checks {
-                            let (icon, color) = match check.state {
-                                CheckState::Passed => (IconName::Check, Color::Success),
-                                CheckState::Failed => (IconName::XCircle, Color::Error),
-                                CheckState::Pending => (IconName::Circle, Color::Warning),
-                                CheckState::Skipped => (IconName::Dash, Color::Muted),
-                            };
-                            let url = check.url.clone();
-                            menu = menu.item(
-                                ContextMenuEntry::new(check.name)
-                                    .icon(icon)
-                                    .icon_color(color)
-                                    .disabled(url.is_none())
-                                    .handler(move |_, cx| {
-                                        if let Some(url) = &url {
-                                            cx.open_url(url);
-                                        }
-                                    }),
-                            );
-                        }
-                        menu
+                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                        add_checks(menu, checks)
                     }))
                 })
                 .into_any_element(),
         )
+    }
+
+    fn zzed_merge_method(&self, pull_request: &PullRequest) -> MergeMethod {
+        self.zzed_pull_request
+            .merge_method
+            .filter(|method| pull_request.allowed_methods.contains(method))
+            .unwrap_or(pull_request.default_method)
     }
 
     fn render_merge_button(
@@ -673,10 +659,7 @@ impl GitPanel {
                 )
                 .into_any_element();
         }
-        let method = state
-            .merge_method
-            .filter(|method| pull_request.allowed_methods.contains(method))
-            .unwrap_or(pull_request.default_method);
+        let method = self.zzed_merge_method(pull_request);
         let primary = pull_request.primary_action(method);
         let (label, disabled_reason) = match &primary {
             Ok(action) => (action.label(), None),
@@ -720,91 +703,287 @@ impl GitPanel {
             .menu(move |window, cx| {
                 let panel = panel.clone();
                 let pull_request = pull_request.clone();
-                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                    let run = |action: PullRequestAction| {
-                        let panel = panel.clone();
-                        move |window: &mut Window, cx: &mut App| {
-                            panel
-                                .update(cx, |panel, cx| {
-                                    panel.zzed_run_pull_request_action(action, window, cx)
-                                })
-                                .log_err();
-                        }
-                    };
-                    if pull_request.allowed_methods.len() > 1 {
-                        menu = menu.header("Merge Method");
-                        for candidate in MergeMethod::ALL {
-                            if !pull_request.allowed_methods.contains(&candidate) {
-                                continue;
-                            }
-                            let panel = panel.clone();
-                            menu = menu.toggleable_entry(
-                                candidate.menu_label(),
-                                candidate == method,
-                                IconPosition::Start,
-                                None,
-                                move |_, cx| {
-                                    panel
-                                        .update(cx, |panel, cx| {
-                                            panel.zzed_pull_request.merge_method = Some(candidate);
-                                            cx.notify();
-                                        })
-                                        .log_err();
-                                },
-                            );
-                        }
-                        menu = menu.separator();
-                    }
-                    if pull_request.can_merge_now() {
-                        menu = menu.entry(
-                            format!("{} Now", method.button_label()),
-                            None,
-                            run(PullRequestAction::Merge(method)),
-                        );
-                    }
-                    if pull_request.auto_merge.is_some() {
-                        if pull_request.can_disable_auto_merge {
-                            menu = menu.entry(
-                                "Cancel Auto-merge",
-                                None,
-                                run(PullRequestAction::DisableAutoMerge),
-                            );
-                        }
-                    } else if pull_request.can_enable_auto_merge {
-                        menu = menu.entry(
-                            "Enable Auto-merge",
-                            None,
-                            run(PullRequestAction::EnableAutoMerge(method)),
-                        );
-                    }
-                    if pull_request.merge_state == "BEHIND" {
-                        menu = menu.entry(
-                            format!("Update Branch from {}", pull_request.base_branch),
-                            None,
-                            run(PullRequestAction::UpdateBranch),
-                        );
-                    }
-                    if pull_request.is_draft {
-                        menu = menu.entry(
-                            "Mark Ready for Review",
-                            None,
-                            run(PullRequestAction::MarkReadyForReview),
-                        );
-                    }
-                    let url = pull_request.url.clone();
-                    let refresh_panel = panel.clone();
-                    menu.separator()
-                        .entry("Open on GitHub", None, move |_, cx| cx.open_url(&url))
-                        .entry("Refresh", None, move |_, cx| {
-                            refresh_panel
-                                .update(cx, |panel, cx| panel.zzed_fetch_pull_request(cx))
-                                .log_err();
-                        })
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    add_actions(menu, &panel, &pull_request, method)
                 }))
             })
             .into_any_element();
 
         SplitButton::new(left, menu).into_any_element()
+    }
+}
+
+fn add_checks(mut menu: ContextMenu, checks: Vec<Check>) -> ContextMenu {
+    menu = menu.header("Checks");
+    for check in checks {
+        let (icon, color) = match check.state {
+            CheckState::Passed => (IconName::Check, Color::Success),
+            CheckState::Failed => (IconName::XCircle, Color::Error),
+            CheckState::Pending => (IconName::Circle, Color::Warning),
+            CheckState::Skipped => (IconName::Dash, Color::Muted),
+        };
+        let url = check.url.clone();
+        menu = menu.item(
+            ContextMenuEntry::new(check.name)
+                .icon(icon)
+                .icon_color(color)
+                .disabled(url.is_none())
+                .handler(move |_, cx| {
+                    if let Some(url) = &url {
+                        cx.open_url(url);
+                    }
+                }),
+        );
+    }
+    menu
+}
+
+/// The merge method picker and the actions that apply to the pull request now.
+fn add_actions(
+    mut menu: ContextMenu,
+    panel: &WeakEntity<GitPanel>,
+    pull_request: &PullRequest,
+    method: MergeMethod,
+) -> ContextMenu {
+    let run = |action: PullRequestAction| {
+        let panel = panel.clone();
+        move |window: &mut Window, cx: &mut App| {
+            panel
+                .update(cx, |panel, cx| {
+                    panel.zzed_run_pull_request_action(action, window, cx)
+                })
+                .log_err();
+        }
+    };
+    if pull_request.allowed_methods.len() > 1 {
+        menu = menu.header("Merge Method");
+        for candidate in MergeMethod::ALL {
+            if !pull_request.allowed_methods.contains(&candidate) {
+                continue;
+            }
+            let panel = panel.clone();
+            menu = menu.toggleable_entry(
+                candidate.menu_label(),
+                candidate == method,
+                IconPosition::Start,
+                None,
+                move |_, cx| {
+                    panel
+                        .update(cx, |panel, cx| {
+                            panel.zzed_pull_request.merge_method = Some(candidate);
+                            cx.notify();
+                        })
+                        .log_err();
+                },
+            );
+        }
+        menu = menu.separator();
+    }
+    if pull_request.can_merge_now() {
+        menu = menu.entry(
+            format!("{} Now", method.button_label()),
+            None,
+            run(PullRequestAction::Merge(method)),
+        );
+    }
+    if pull_request.auto_merge.is_some() {
+        if pull_request.can_disable_auto_merge {
+            menu = menu.entry(
+                "Cancel Auto-merge",
+                None,
+                run(PullRequestAction::DisableAutoMerge),
+            );
+        }
+    } else if pull_request.can_enable_auto_merge {
+        menu = menu.entry(
+            "Enable Auto-merge",
+            None,
+            run(PullRequestAction::EnableAutoMerge(method)),
+        );
+    }
+    if pull_request.merge_state == "BEHIND" {
+        menu = menu.entry(
+            format!("Update Branch from {}", pull_request.base_branch),
+            None,
+            run(PullRequestAction::UpdateBranch),
+        );
+    }
+    if pull_request.is_draft {
+        menu = menu.entry(
+            "Mark Ready for Review",
+            None,
+            run(PullRequestAction::MarkReadyForReview),
+        );
+    }
+    add_links(menu.separator(), panel, pull_request)
+}
+
+fn add_links(
+    menu: ContextMenu,
+    panel: &WeakEntity<GitPanel>,
+    pull_request: &PullRequest,
+) -> ContextMenu {
+    let url = pull_request.url.clone();
+    let panel = panel.clone();
+    menu.entry("Open on GitHub", None, move |_, cx| cx.open_url(&url))
+        .entry("Refresh", None, move |_, cx| {
+            panel
+                .update(cx, |panel, cx| panel.zzed_fetch_pull_request(cx))
+                .log_err();
+        })
+}
+
+/// Zzed: a compact status bar chip for the branch's pull request (number,
+/// state and CI result) whose menu lists the checks and the merge actions.
+/// It reads the git panel's lookup, so both always agree.
+pub struct ZzedPullRequestStatusItem {
+    workspace: WeakEntity<Workspace>,
+    git_panel: Option<WeakEntity<GitPanel>>,
+    _observe_panel: Option<Subscription>,
+}
+
+impl ZzedPullRequestStatusItem {
+    pub fn new(workspace: &Workspace) -> Self {
+        Self {
+            workspace: workspace.weak_handle(),
+            git_panel: None,
+            _observe_panel: None,
+        }
+    }
+
+    /// The git panel loads after the status bar, so pick it up on first render that finds it.
+    fn git_panel(&mut self, cx: &mut Context<Self>) -> Option<Entity<GitPanel>> {
+        if let Some(panel) = self.git_panel.as_ref().and_then(WeakEntity::upgrade) {
+            return Some(panel);
+        }
+        let panel = self.workspace.upgrade()?.read(cx).panel::<GitPanel>(cx)?;
+        self._observe_panel = Some(cx.observe(&panel, |_, _, cx| cx.notify()));
+        self.git_panel = Some(panel.downgrade());
+        Some(panel)
+    }
+}
+
+impl Render for ZzedPullRequestStatusItem {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(panel) = self.git_panel(cx) else {
+            return div().into_any_element();
+        };
+        let panel_state = panel.read(cx);
+        let LookupStatus::Found(pull_request) = &panel_state.zzed_pull_request.status else {
+            return div().into_any_element();
+        };
+        let pull_request = pull_request.clone();
+        let method = panel_state.zzed_merge_method(&pull_request);
+        let can_act = pull_request.state == PullRequestState::Open
+            && pull_request.viewer_can_write
+            && panel_state.zzed_pull_request.pending_action.is_none();
+
+        let state_color = match pull_request.state {
+            PullRequestState::Merged => Color::Accent,
+            PullRequestState::Closed => Color::Error,
+            PullRequestState::Open if pull_request.is_draft => Color::Muted,
+            PullRequestState::Open => Color::Success,
+        };
+        let count = |state| {
+            pull_request
+                .checks
+                .iter()
+                .filter(|check| check.state == state)
+                .count()
+        };
+        let (failed, pending, passed) = (
+            count(CheckState::Failed),
+            count(CheckState::Pending),
+            count(CheckState::Passed),
+        );
+        let checks: Option<(IconName, Color, String)> = if pull_request.checks.is_empty() {
+            None
+        } else if failed > 0 {
+            Some((IconName::XCircle, Color::Error, format!("{failed} failing")))
+        } else if pending > 0 {
+            Some((
+                IconName::LoadCircle,
+                Color::Warning,
+                format!("{pending} pending"),
+            ))
+        } else {
+            Some((IconName::Check, Color::Success, format!("{passed} passed")))
+        };
+        let state_text = match pull_request.state {
+            PullRequestState::Merged => "merged",
+            PullRequestState::Closed => "closed",
+            PullRequestState::Open if pull_request.is_draft => "draft",
+            PullRequestState::Open if pull_request.auto_merge.is_some() => "auto-merge on",
+            PullRequestState::Open => "open",
+        };
+        let tooltip_title: SharedString =
+            format!("#{} {}", pull_request.number, pull_request.title).into();
+        let tooltip_meta: SharedString = match &checks {
+            Some((_, _, label)) => format!("{state_text}, checks: {label}"),
+            None => state_text.to_string(),
+        }
+        .into();
+        let checks_icon = checks.map(|(icon, color, _)| {
+            let icon = Icon::new(icon).size(IconSize::XSmall).color(color);
+            if failed == 0 && pending > 0 {
+                icon.with_rotate_animation(2).into_any_element()
+            } else {
+                icon.into_any_element()
+            }
+        });
+
+        let panel = panel.downgrade();
+        PopoverMenu::new("zzed-pull-request-status")
+            .trigger_with_tooltip(
+                ButtonLike::new("zzed-pull-request-status-button").child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Icon::new(IconName::PullRequest)
+                                .size(IconSize::Small)
+                                .color(state_color),
+                        )
+                        .child(
+                            Label::new(format!("#{}", pull_request.number))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .children(checks_icon),
+                ),
+                move |_, cx| {
+                    Tooltip::with_meta(tooltip_title.clone(), None, tooltip_meta.clone(), cx)
+                },
+            )
+            .anchor(Anchor::BottomLeft)
+            .menu(move |window, cx| {
+                let panel = panel.clone();
+                let pull_request = pull_request.clone();
+                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                    if !pull_request.checks.is_empty() {
+                        menu = add_checks(menu, pull_request.checks.clone()).separator();
+                    }
+                    if can_act {
+                        add_actions(menu, &panel, &pull_request, method)
+                    } else {
+                        add_links(menu, &panel, &pull_request)
+                    }
+                }))
+            })
+            .into_any_element()
+    }
+}
+
+impl workspace::StatusItemView for ZzedPullRequestStatusItem {
+    fn set_active_pane_item(
+        &mut self,
+        _active_pane_item: Option<&dyn workspace::ItemHandle>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    fn hide_setting(&self, _: &App) -> Option<workspace::HideStatusItem> {
+        None
     }
 }
 
