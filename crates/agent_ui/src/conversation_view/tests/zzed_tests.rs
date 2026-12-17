@@ -261,3 +261,71 @@ async fn test_long_terminal_output_is_trimmed_only_when_the_command_succeeded(
         );
     }
 }
+
+#[gpui::test]
+async fn test_code_span_links_resolve_in_the_thread_work_dir(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        util::path!("/project"),
+        json!({ "tonks": { "lib": { "app-integrated": { "app-integrated.tsx": "" } } } }),
+    )
+    .await;
+    fs.insert_tree(
+        util::path!("/worktrees/feature"),
+        json!({ "tonks": { "lib": { "app-integrated": { "app-integrated.tsx": "" } } } }),
+    )
+    .await;
+    let project = Project::test(fs, [Path::new(util::path!("/project"))], cx).await;
+    let resolver = cx.update(|cx| AgentCodeSpanResolver::new(&project.downgrade(), cx));
+    let resolve = |resolver: &AgentCodeSpanResolver, cx: &mut TestAppContext| {
+        cx.update(|cx| resolver.try_resolve("app-integrated/app-integrated.tsx:81", cx))
+            .map(|uri| MentionUri::parse(&uri, PathStyle::local()).unwrap())
+    };
+    let expected = |abs_path: &str| MentionUri::Selection {
+        abs_path: Some(PathBuf::from(abs_path)),
+        line_range: 80..=80,
+        column: None,
+    };
+
+    assert_eq!(
+        resolve(&resolver, cx),
+        None,
+        "the suffix search runs in the background"
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        resolve(&resolver, cx),
+        Some(expected(util::path!(
+            "/project/tonks/lib/app-integrated/app-integrated.tsx"
+        )))
+    );
+
+    resolver.zzed_set_work_dirs(Some(&PathList::new(&[Path::new(util::path!(
+        "/worktrees/feature"
+    ))])));
+    resolve(&resolver, cx);
+    cx.run_until_parked();
+    assert_eq!(
+        resolve(&resolver, cx),
+        Some(expected(util::path!(
+            "/worktrees/feature/tonks/lib/app-integrated/app-integrated.tsx"
+        ))),
+        "a thread in another git worktree links to its own copy"
+    );
+    assert_eq!(
+        cx.update(|cx| resolver.try_resolve("tonks/lib/app-integrated/app-integrated.tsx", cx)),
+        None,
+        "an exact path outside the project is checked on disk first"
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| resolver.try_resolve("tonks/lib/app-integrated/app-integrated.tsx", cx))
+            .map(|uri| MentionUri::parse(&uri, PathStyle::local()).unwrap()),
+        Some(MentionUri::File {
+            abs_path: PathBuf::from(util::path!(
+                "/worktrees/feature/tonks/lib/app-integrated/app-integrated.tsx"
+            ))
+        })
+    );
+}

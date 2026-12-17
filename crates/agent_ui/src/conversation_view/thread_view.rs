@@ -13552,6 +13552,7 @@ impl ThreadView {
         cx: &App,
     ) -> MarkdownElement {
         let list_state = self.list_state.clone();
+        self.code_span_resolver.zzed_set_work_dirs(self.thread.read(cx).work_dirs()); // Zzed
         render_agent_markdown(
             markdown,
             style,

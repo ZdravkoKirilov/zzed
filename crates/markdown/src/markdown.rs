@@ -3,6 +3,7 @@ mod mermaid;
 pub mod parser;
 mod path_range;
 mod selection;
+mod zzed_path_links; // Zzed: plain-text file paths as links
 
 use base64::Engine as _;
 use gpui::EdgesRefinement;
@@ -3580,6 +3581,9 @@ impl Element for MarkdownElement {
                     let text = &parsed_markdown.source[range.clone()];
                     if let Some(current_code_block_text) = &mut current_code_block_text {
                         current_code_block_text.push_str(text);
+                    }
+                    if self.zzed_push_text_with_path_links(&mut builder, text, range.clone(), cx) {
+                        continue; // Zzed
                     }
                     builder.push_highlighted_text(
                         text,

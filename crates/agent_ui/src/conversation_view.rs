@@ -113,6 +113,7 @@ mod message_queue;
 mod subagent_card;
 mod thread_search_bar;
 mod thread_view;
+mod zzed_file_links; // Zzed: worktree-aware file links in agent messages
 pub use message_queue::*;
 pub use thread_view::*;
 
@@ -4223,6 +4224,7 @@ struct AgentCodeSpanResolverInner {
     project: WeakEntity<Project>,
     images: Entity<AgentImages>,
     cache: Mutex<LruCache<Arc<str>, Option<SharedString>>>,
+    zzed: zzed_file_links::ZzedFileLinks, // Zzed
 }
 
 impl AgentCodeSpanResolver {
@@ -4232,6 +4234,7 @@ impl AgentCodeSpanResolver {
                 project: project.clone(),
                 images: cx.new(|_| AgentImages::new(project.clone())),
                 cache: Mutex::new(LruCache::new(CODE_SPAN_CACHE_CAPACITY)),
+                zzed: zzed_file_links::ZzedFileLinks::new(), // Zzed
             }),
         }
     }
@@ -4270,7 +4273,7 @@ impl AgentCodeSpanResolver {
             return cached;
         }
 
-        let resolved = self.resolve_uncached(trimmed, cx);
+        let resolved = self.zzed_resolve(trimmed, cx); // Zzed: was self.resolve_uncached
         self.inner
             .cache
             .lock()
