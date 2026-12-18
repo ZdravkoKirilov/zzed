@@ -7,6 +7,9 @@ use std::{env, str::FromStr, sync::LazyLock};
 use gpui::{App, Global};
 use semver::Version;
 
+// Zzed: the GitHub release a published build belongs to.
+pub mod zzed_release;
+
 const ZED_DOCS_URL: &str = "https://zed.dev/docs";
 
 /// stable | dev | nightly | preview
@@ -199,7 +202,8 @@ impl ReleaseChannel {
 
     /// Returns whether we want to poll for updates for this [`ReleaseChannel`]
     pub fn poll_for_updates(&self) -> bool {
-        !matches!(self, ReleaseChannel::Dev)
+        // Zzed: published builds are on the dev channel and update from the fork.
+        !matches!(self, ReleaseChannel::Dev) || zzed_release::RELEASE_TAG.is_some()
     }
 
     /// Returns the display name for this [`ReleaseChannel`].

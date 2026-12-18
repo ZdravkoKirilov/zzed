@@ -220,7 +220,8 @@ impl WslRemoteConnection {
         cx: &mut AsyncApp,
     ) -> Result<Arc<RelPath>> {
         let version_str = match release_channel {
-            ReleaseChannel::Dev => "build".to_string(),
+            // Zzed: a published build names its server after its release.
+            ReleaseChannel::Dev => release_channel::zzed_release::dev_remote_server_version(),
             _ => version.to_string(),
         };
 

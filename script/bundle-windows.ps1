@@ -40,8 +40,10 @@ function Get-VSArch {
     }
 }
 
+# Zzed: GitHub's hosted runners have the Enterprise edition.
+$vsEdition = if ($env:ZZED_VS_EDITION) { $env:ZZED_VS_EDITION } else { "Community" }
 Push-Location
-& "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
+& "C:\Program Files\Microsoft Visual Studio\2022\$vsEdition\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
 Pop-Location
 
 $target = "$Architecture-pc-windows-msvc"
@@ -353,14 +355,15 @@ CheckEnvironmentVariables
 PrepareForBundle
 GenerateLicenses
 BuildZedAndItsFriends
-BuildRemoteServer
+# Zzed: releases ship only the Linux remote server, and no debug symbols.
+if (-not $env:ZZED_RELEASE_TAG) { BuildRemoteServer }
 if ($explorerCommandClsid) {
     cargo --config .cargo/bundle-config.toml build --release --features $channel --no-default-features --package explorer_command --target $target
     MakeAppx
     Copy-Item -Path ".\$CargoOutDir\explorer_command.dll" -Destination "$innoDir\appx\explorer_command.dll" -Force
 }
 SignZedAndItsFriends
-ZipZedAndItsFriendsDebug
+if (-not $env:ZZED_RELEASE_TAG) { ZipZedAndItsFriendsDebug }
 DownloadConpty
 CollectFiles
 BuildInstaller

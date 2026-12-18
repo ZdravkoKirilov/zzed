@@ -1,0 +1,110 @@
+# Builds the Zzed Windows installer and the Linux remote servers it downloads when you connect to
+# WSL or SSH, and publishes them as a GitHub release.
+#
+# It runs only when started by hand. The release tag, such as zzed-v1.34.0-7, is the Zed version
+# plus this workflow's run number. It is compiled into the app, which is how an installed Zzed
+# finds its own remote server and knows when a newer release is out.
+name: zzed_release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # The settings of upstream's release-fast profile, without debug info. The full release profile
+  # is too heavy for GitHub's 4-core runners.
+  CARGO_PROFILE_RELEASE_DEBUG: 'false'
+  CARGO_PROFILE_RELEASE_LTO: 'false'
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+    - id: tag
+      run: |
+        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/zed/Cargo.toml | head -n 1)
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        echo "tag=zzed-v$version-$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+  remote_server_linux:
+    needs: version
+    strategy:
+      matrix:
+        include:
+        - arch: x86_64
+          runner: ubuntu-24.04
+        - arch: aarch64
+          runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      ZZED_RELEASE_TAG: ${{ needs.version.outputs.tag }}
+    steps:
+    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+    - name: Install system packages
+      run: |
+        ./script/linux
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+    - name: Build the remote server
+      run: |
+        rustup target add "$TARGET"
+        export "CC_${TARGET//-/_}=musl-gcc"
+        cargo --config .cargo/bundle-config.toml build --release --target "$TARGET" --package remote_server
+    - name: Compress the remote server
+      run: |
+        strip "target/$TARGET/release/remote-server"
+        "target/$TARGET/release/remote-server" version
+        gzip --stdout --best "target/$TARGET/release/remote-server" > "zed-remote-server-linux-${{ matrix.arch }}.gz"
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: remote-server-linux-${{ matrix.arch }}
+        path: zed-remote-server-linux-${{ matrix.arch }}.gz
+        if-no-files-found: error
+  windows_x86_64:
+    needs: version
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      ZZED_VS_EDITION: Enterprise
+      ZZED_RELEASE_TAG: ${{ needs.version.outputs.tag }}
+    steps:
+    - run: git config --global core.longpaths true
+    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+    # Turns on the settings-controlled agent features (such as "Fork from here") that upstream
+    # limits to debug builds and Zed staff.
+    - name: Enable beta agent features
+      shell: pwsh
+      run: Add-Content .cargo/bundle-config.toml "`n[profile.release.package.feature_flags]`ndebug-assertions = true"
+    - name: Build the installer
+      shell: pwsh
+      run: script/bundle-windows.ps1 -Architecture x86_64
+    - name: Name the installer
+      shell: pwsh
+      run: Move-Item target/Zed-x86_64.exe Zzed-windows-x86_64.exe
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: windows-x86_64
+        path: Zzed-windows-x86_64.exe
+        if-no-files-found: error
+  publish:
+    needs: [version, remote_server_linux, windows_x86_64]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+    - name: Publish the release
+      run: |
+        gh run download "$GITHUB_RUN_ID" --dir artifacts
+        gh release create "$TAG" artifacts/*/* \
+          --target "$GITHUB_SHA" \
+          --title "Zzed ${TAG#zzed-}" \
+          --notes "Windows: download and run \`Zzed-windows-x86_64.exe\`. The installer is unsigned, so SmartScreen asks first: choose **More info**, then **Run anyway**. The \`zed-remote-server\` files are downloaded by Zzed itself when you connect to WSL or SSH."

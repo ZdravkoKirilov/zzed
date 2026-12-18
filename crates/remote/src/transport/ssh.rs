@@ -1099,7 +1099,8 @@ impl SshRemoteConnection {
         cx: &mut AsyncApp,
     ) -> Result<Arc<RelPath>> {
         let version_str = match release_channel {
-            ReleaseChannel::Dev => "build".to_string(),
+            // Zzed: a published build names its server after its release.
+            ReleaseChannel::Dev => release_channel::zzed_release::dev_remote_server_version(),
             _ => version.to_string(),
         };
         let binary_name = format!(
@@ -1171,6 +1172,8 @@ impl SshRemoteConnection {
 
         let wanted_version = cx.update(|cx| match release_channel {
             ReleaseChannel::Nightly => Ok(None),
+            // Zzed: a published build downloads its server from its GitHub release.
+            ReleaseChannel::Dev if release_channel::zzed_release::RELEASE_TAG.is_some() => Ok(None),
             ReleaseChannel::Dev => {
                 anyhow::bail!(
                     "ZED_BUILD_REMOTE_SERVER is not set and no remote server exists at ({:?})",

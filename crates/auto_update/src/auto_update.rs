@@ -33,6 +33,9 @@ use util::command::new_command;
 use workspace::Workspace;
 pub use zed_actions::auto_update::Check;
 
+// Zzed: updates and remote servers come from the fork's GitHub releases.
+mod zzed_releases;
+
 const SHOULD_SHOW_UPDATE_NOTIFICATION_KEY: &str = "auto-updater-should-show-updated-notification";
 
 #[derive(Debug)]
@@ -342,6 +345,11 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
 }
 
 pub fn release_notes_url(cx: &mut App) -> Option<String> {
+    // Zzed: a published build's notes are on its GitHub release.
+    if let Some(url) = zzed_releases::release_notes_url() {
+        return Some(url);
+    }
+
     let release_channel = ReleaseChannel::try_global(cx)?;
     let url = match release_channel {
         ReleaseChannel::Stable | ReleaseChannel::Preview => {
@@ -682,6 +690,12 @@ impl AutoUpdater {
         arch: &str,
         cx: &mut AsyncApp,
     ) -> Result<ReleaseAsset> {
+        // Zzed: a dev-channel build gets its downloads from the fork, never from zed.dev.
+        if release_channel == ReleaseChannel::Dev {
+            let http_client = this.read_with(cx, |this, _| this.client.http_client());
+            return zzed_releases::release_asset(asset, os, arch, http_client).await;
+        }
+
         let client = this.read_with(cx, |this, _| this.client.clone());
 
         let (system_id, metrics_id, is_staff) = if client.telemetry().metrics_enabled() {
@@ -871,6 +885,11 @@ impl AutoUpdater {
         fetched_version: String,
         status: AutoUpdateStatus,
     ) -> Result<Option<Version>> {
+        // Zzed: builds of the same Zed version differ only by build number.
+        if let Some(tag) = release_channel::zzed_release::RELEASE_TAG {
+            return zzed_releases::newer_version(tag, &fetched_version, status);
+        }
+
         let fetched_version = fetched_version.parse::<Version>()?;
 
         match release_channel {
