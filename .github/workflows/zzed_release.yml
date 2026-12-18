@@ -49,6 +49,11 @@ jobs:
       run: |
         ./script/linux
         echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+    # Keeps compiled third-party crates between runs. Zzed's own crates always recompile.
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        key: ${{ matrix.arch }}
+        cache-on-failure: true
     - name: Build the remote server
       run: |
         rustup target add "$TARGET"
@@ -79,6 +84,10 @@ jobs:
     - name: Enable beta agent features
       shell: pwsh
       run: Add-Content .cargo/bundle-config.toml "`n[profile.release.package.feature_flags]`ndebug-assertions = true"
+    # Keeps compiled third-party crates between runs. Zzed's own crates always recompile.
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        cache-on-failure: true
     - name: Build the installer
       shell: pwsh
       run: script/bundle-windows.ps1 -Architecture x86_64
