@@ -232,7 +232,6 @@ fn main() {
         return;
     }
 
-    #[cfg(unix)]
     if let (Some(socket), Some(caller)) = (&args.zzed_mcp_bridge, &args.zzed_mcp_caller) {
         askpass::zzed_mcp_bridge(socket, caller);
         return;
@@ -2228,12 +2227,10 @@ struct Args {
     /// Zzed: relays an agent's stdio MCP connection to Zed's coordination
     /// tools at this socket.
     #[arg(long, hide = true, requires = "zzed_mcp_caller")]
-    #[cfg(unix)]
     zzed_mcp_bridge: Option<String>,
 
     /// Zzed: the calling session, sent ahead of the relayed MCP messages.
     #[arg(long, hide = true)]
-    #[cfg(unix)]
     zzed_mcp_caller: Option<String>,
 
     #[arg(long, hide = true)]

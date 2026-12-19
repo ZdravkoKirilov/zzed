@@ -4,7 +4,9 @@ use crate::{
         RemoteCommand, home_relative_path, home_staged_launcher_command,
         home_stdio_launcher_command,
     },
-    remote_client::{CommandTemplate, Interactive, RemoteConnection, RemoteConnectionOptions},
+    remote_client::{
+        CommandTemplate, Interactive, RemoteConnection, RemoteConnectionOptions, ZzedMcpForward,
+    },
     transport::{HOME_DIR_ARGS, HOME_DIR_PROGRAM, parse_home_dir, parse_platform, parse_shell},
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -635,7 +637,7 @@ impl RemoteConnection for SshRemoteConnection {
         &self,
         local_socket: &std::path::Path,
         remote_socket: &str,
-    ) -> Result<(CommandTemplate, String)> {
+    ) -> Result<ZzedMcpForward> {
         anyhow::ensure!(
             !self.ssh_platform.os.is_windows(),
             "Zed's coordination tools need a Unix remote host"
@@ -664,14 +666,15 @@ impl RemoteConnection for SshRemoteConnection {
             format!("{remote_socket}:{}", local_socket.display()),
         ]);
         args.extend(self.socket.connection_options.ssh_destination_args());
-        Ok((
-            CommandTemplate {
+        Ok(ZzedMcpForward {
+            command: CommandTemplate {
                 program: "ssh".into(),
                 args,
                 env: self.socket.envs.clone(),
             },
+            over_stdio: false,
             binary,
-        ))
+        })
     }
 
     fn upload_directory(

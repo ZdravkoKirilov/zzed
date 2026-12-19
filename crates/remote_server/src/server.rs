@@ -107,6 +107,12 @@ pub enum Commands {
         socket: String,
         caller: String,
     },
+    /// Zzed: listens for those relays where the socket can't be forwarded (WSL),
+    /// and carries them to Zed over stdin and stdout.
+    #[cfg(unix)]
+    ZzedMcpRelay {
+        socket: String,
+    },
 }
 
 pub fn run(command: Commands) -> anyhow::Result<()> {
@@ -137,6 +143,10 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
         Commands::ZzedMcpBridge { socket, caller } => {
             askpass::zzed_mcp_bridge(&socket, &caller);
             Ok(())
+        }
+        #[cfg(unix)]
+        Commands::ZzedMcpRelay { socket } => {
+            askpass::zzed_mcp_relay(&socket).context("relaying Zed's coordination tools")
         }
         Commands::Tcp {
             address,

@@ -1,7 +1,9 @@
 use crate::{
     RemoteArch, RemoteClientDelegate, RemoteOs, RemotePlatform,
     command::{RemoteCommand, home_staged_launcher_command, home_stdio_launcher_command},
-    remote_client::{CommandTemplate, Interactive, RemoteConnection, RemoteConnectionOptions},
+    remote_client::{
+        CommandTemplate, Interactive, RemoteConnection, RemoteConnectionOptions, ZzedMcpForward,
+    },
     transport::{HOME_DIR_ARGS, HOME_DIR_PROGRAM, parse_home_dir, parse_platform, parse_shell},
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -688,6 +690,36 @@ impl RemoteConnection for WslRemoteConnection {
         _: Vec<(u16, String, u16)>,
     ) -> anyhow::Result<CommandTemplate> {
         Err(anyhow!("WSL shares a network interface with the host"))
+    }
+
+    fn zzed_mcp_forward(&self, _: &Path, remote_socket: &str) -> Result<ZzedMcpForward> {
+        let remote_binary_path = self
+            .remote_binary_path
+            .as_ref()
+            .context("Remote binary path not set")?;
+        let home_dir = self
+            .home_dir
+            .as_deref()
+            .context("Remote home directory unknown")?;
+        let binary = format!(
+            "{}/{}",
+            home_dir.trim_end_matches('/'),
+            remote_binary_path.display(PathStyle::Unix)
+        );
+        // Sockets don't cross between Windows and WSL 2, so the remote server relays.
+        let command = self.build_command(
+            Some(binary.clone()),
+            &["zzed-mcp-relay".into(), remote_socket.into()],
+            &HashMap::default(),
+            None,
+            None,
+            Interactive::No,
+        )?;
+        Ok(ZzedMcpForward {
+            command,
+            over_stdio: true,
+            binary,
+        })
     }
 
     fn connection_options(&self) -> RemoteConnectionOptions {

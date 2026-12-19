@@ -6,7 +6,7 @@
 //! Zed's own agent tools only reach Zed Agent, so the tools are served over
 //! MCP. Zed listens on a Unix socket; each session gets a stdio server that
 //! relays to it (`zed --zzed-mcp-bridge` here, `zzed-mcp-bridge` of the remote
-//! server over SSH, through a socket forwarded back to this machine). The
+//! server over SSH or WSL, through a socket that leads back to this machine). The
 //! relay names its session first, so a call knows which thread made it.
 //!
 //! Agents can also steer the user's diff review: list the changed files and
@@ -32,7 +32,10 @@ use context_server::types::{
     Implementation, InitializeParams, InitializeResponse, ProtocolVersion, ServerCapabilities,
     ToolAnnotations, ToolResponseContent, ToolsCapabilities, requests::Initialize,
 };
-use gpui::{App, AsyncApp, Entity, EntityId, SharedString, Task, TaskExt as _, WindowHandle};
+use gpui::{
+    App, AppContext as _, AsyncApp, Entity, EntityId, SharedString, Task, TaskExt as _,
+    WindowHandle,
+};
 use project::Project;
 use project::context_server_store::ContextServerConfiguration;
 use schemars::JsonSchema;
@@ -116,7 +119,7 @@ struct State {
     /// Chats started with `open_chat`, by session, with the session that
     /// started them.
     parents: RefCell<HashMap<String, String>>,
-    /// Reverse socket forwards to SSH hosts, by remote client.
+    /// Forwards of the socket to remote hosts, by remote client.
     remote_forwards: RefCell<HashMap<EntityId, RemoteForward>>,
 }
 
@@ -137,6 +140,7 @@ struct RemoteForward {
     remote_socket: String,
     binary: String,
     process: Child,
+    _stdio_forward: Option<Task<()>>,
 }
 
 impl Drop for RemoteForward {
@@ -175,7 +179,7 @@ impl ZzedSessionMcpServer for SessionServer {
             }
             Some(remote_client) => {
                 let (binary, remote_socket) = self
-                    .remote_forward(remote_client.entity_id(), &remote_client.read(cx))
+                    .remote_forward(remote_client.entity_id(), &remote_client.read(cx), cx)
                     .log_err()?;
                 let args = vec![
                     "zzed-mcp-bridge".to_string(),
@@ -213,6 +217,7 @@ impl SessionServer {
         &self,
         remote_client_id: EntityId,
         remote_client: &remote::RemoteClient,
+        cx: &App,
     ) -> Result<(String, String)> {
         let mut forwards = self.state.remote_forwards.borrow_mut();
         if let Some(forward) = forwards.get_mut(&remote_client_id)
@@ -226,18 +231,46 @@ impl SessionServer {
             .get(&remote_client_id)
             .map(|forward| forward.remote_socket.clone())
             .unwrap_or_else(|| format!("/tmp/zzed-mcp-{}.sock", uuid::Uuid::new_v4().simple()));
-        let (template, binary) =
-            remote_client.zzed_mcp_forward(&self.socket_path, &remote_socket)?;
+        let remote::ZzedMcpForward {
+            command: template,
+            over_stdio,
+            binary,
+        } = remote_client.zzed_mcp_forward(&self.socket_path, &remote_socket)?;
         let mut command = util::command::new_std_command(&template.program);
         command.args(&template.args).envs(&template.env);
-        let process = Child::spawn(command, Stdio::null(), Stdio::null(), Stdio::null())
-            .context("starting the SSH forward for Zed's coordination tools")?;
+        let stdio = || {
+            if over_stdio {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            }
+        };
+        let mut process = Child::spawn(command, stdio(), stdio(), Stdio::null())
+            .context("starting the forward for Zed's coordination tools")?;
+        let stdio_forward =
+            process
+                .stdout
+                .take()
+                .zip(process.stdin.take())
+                .map(|(relay_output, relay_input)| {
+                    let socket_path = self.socket_path.clone();
+                    cx.background_spawn(async move {
+                        context_server::zzed_stdio_forward::forward(
+                            relay_output,
+                            relay_input,
+                            &socket_path,
+                        )
+                        .await
+                        .log_err();
+                    })
+                });
         forwards.insert(
             remote_client_id,
             RemoteForward {
                 remote_socket: remote_socket.clone(),
                 binary: binary.clone(),
                 process,
+                _stdio_forward: stdio_forward,
             },
         );
         Ok((binary, remote_socket))

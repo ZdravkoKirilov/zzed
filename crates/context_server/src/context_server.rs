@@ -6,6 +6,7 @@ pub mod protocol;
 pub mod test;
 pub mod transport;
 pub mod types;
+pub mod zzed_stdio_forward;
 
 use collections::HashMap;
 use http_client::HttpClient;

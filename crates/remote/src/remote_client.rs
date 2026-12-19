@@ -1196,7 +1196,7 @@ impl RemoteClient {
         &self,
         local_socket: &std::path::Path,
         remote_socket: &str,
-    ) -> Result<(CommandTemplate, String)> {
+    ) -> Result<ZzedMcpForward> {
         self.remote_connection()
             .context("no remote connection")?
             .zzed_mcp_forward(local_socket, remote_socket)
@@ -1674,6 +1674,18 @@ pub struct OpenWslPath {
     pub paths: Vec<PathBuf>,
 }
 
+/// Zzed: makes Zed's MCP socket reachable from a remote host.
+pub struct ZzedMcpForward {
+    /// Runs for as long as the socket should be reachable.
+    pub command: CommandTemplate,
+    /// Whether `command` carries the connections over its stdin and stdout, for
+    /// `context_server::zzed_stdio_forward`, instead of making them itself.
+    pub over_stdio: bool,
+    /// The absolute path of the remote server binary, whose `zzed-mcp-bridge`
+    /// command connects to the socket on the remote host.
+    pub binary: String,
+}
+
 #[async_trait(?Send)]
 pub trait RemoteConnection: Send + Sync {
     fn start_proxy(
@@ -1740,14 +1752,13 @@ pub trait RemoteConnection: Send + Sync {
         &self,
         forwards: Vec<(u16, String, u16)>,
     ) -> Result<CommandTemplate>;
-    /// Zzed: a command that forwards `remote_socket` on the remote host back
-    /// to `local_socket` here, and the absolute path of the remote server
-    /// binary, whose `zzed-mcp-bridge` command connects to that socket.
+    /// Zzed: how to reach `local_socket` here through `remote_socket` on the
+    /// remote host.
     fn zzed_mcp_forward(
         &self,
         _local_socket: &std::path::Path,
         _remote_socket: &str,
-    ) -> Result<(CommandTemplate, String)> {
+    ) -> Result<ZzedMcpForward> {
         Err(anyhow!(
             "Zed's coordination tools aren't available over this kind of remote connection"
         ))

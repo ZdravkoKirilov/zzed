@@ -1,9 +1,11 @@
 mod encrypted_password;
-// Zzed: the stdio bridge to Zed's coordination MCP socket.
-#[cfg(unix)]
+// Zzed: the stdio bridge to Zed's coordination MCP socket, and its relay for WSL.
 mod zzed_mcp_bridge;
 #[cfg(unix)]
+mod zzed_mcp_relay;
 pub use zzed_mcp_bridge::zzed_mcp_bridge;
+#[cfg(unix)]
+pub use zzed_mcp_relay::zzed_mcp_relay;
 
 pub use encrypted_password::{EncryptedPassword, IKnowWhatIAmDoingAndIHaveReadTheDocs};
 

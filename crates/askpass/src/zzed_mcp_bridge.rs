@@ -2,9 +2,8 @@
 /// tools, relaying stdin and stdout to Zed's MCP socket. The first line names
 /// the calling session, so Zed knows which thread a tool call comes from.
 pub fn zzed_mcp_bridge(socket: &str, caller: &str) {
+    use net::UnixStream;
     use std::io::{self, Read as _, Write as _};
-    use std::net::Shutdown;
-    use std::os::unix::net::UnixStream;
     use std::process::exit;
     use std::time::{Duration, Instant};
 
@@ -27,13 +26,16 @@ pub fn zzed_mcp_bridge(socket: &str, caller: &str) {
         "{{\"jsonrpc\":\"2.0\",\"method\":\"zzed/caller\",\"params\":{{\"caller\":{}}}}}\n",
         json_string(caller)
     );
-    let mut writer = match stream.try_clone() {
-        Ok(writer) => writer,
+    #[cfg(unix)]
+    let (mut reader, mut writer) = match stream.try_clone() {
+        Ok(writer) => (stream, writer),
         Err(error) => {
             eprintln!("Error cloning MCP socket: {error}");
             exit(1);
         }
     };
+    #[cfg(windows)]
+    let (mut reader, mut writer) = stream.into_split();
     if let Err(error) = writer.write_all(handshake.as_bytes()) {
         eprintln!("Error writing to Zed's MCP socket: {error}");
         exit(1);
@@ -51,9 +53,12 @@ pub fn zzed_mcp_bridge(socket: &str, caller: &str) {
                 }
             }
         }
-        writer.shutdown(Shutdown::Write).ok();
+        #[cfg(unix)]
+        writer.shutdown(std::net::Shutdown::Write).ok();
+        // Windows sockets here can't be half closed; with its input gone, so is the agent.
+        #[cfg(windows)]
+        exit(0);
     });
-    let mut reader = stream;
     let mut stdout = io::stdout();
     let mut buffer = [0; 8192];
     loop {
