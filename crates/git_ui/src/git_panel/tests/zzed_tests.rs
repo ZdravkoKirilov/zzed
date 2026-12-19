@@ -55,3 +55,118 @@ async fn test_open_diff_for_image_opens_image_diff(cx: &mut TestAppContext) {
         assert_eq!(image_diff.read(cx).sides_loaded(), (true, true));
     });
 }
+
+#[gpui::test]
+async fn test_section_diff_stats_split_staged_and_unstaged_lines(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+            ".git": {},
+            "partial.rs": "worktree one",
+            "unstaged.rs": "one\ntwo\nthree",
+        }),
+    )
+    .await;
+    let modified = |index_status, worktree_status| {
+        TrackedStatus {
+            index_status,
+            worktree_status,
+        }
+        .into()
+    };
+    fs.set_status_for_repo(
+        path!("/project/.git").as_ref(),
+        &[
+            (
+                "partial.rs",
+                modified(StatusCode::Modified, StatusCode::Modified),
+            ),
+            (
+                "unstaged.rs",
+                modified(StatusCode::Unmodified, StatusCode::Modified),
+            ),
+        ],
+    );
+    fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+        state.head_contents.insert(
+            repo_path("partial.rs"),
+            "head one\nhead two\nhead three\nhead four".into(),
+        );
+        state
+            .index_contents
+            .insert(repo_path("partial.rs"), "index one\nindex two".into());
+        for contents in [&mut state.head_contents, &mut state.index_contents] {
+            contents.insert(repo_path("unstaged.rs"), "old".into());
+        }
+    })
+    .expect("fake repository should exist");
+
+    let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+    let window_handle =
+        cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window_handle
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+    let set_git_panel_settings = |cx: &mut VisualTestContext, group_by, diff_stats| {
+        cx.update(|_window, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let git_panel = settings.git_panel.get_or_insert_default();
+                    git_panel.group_by = Some(group_by);
+                    git_panel.diff_stats = Some(diff_stats);
+                })
+            });
+        });
+    };
+    set_git_panel_settings(cx, GitPanelGroupBy::Staging, true);
+    cx.run_until_parked();
+
+    let panel = workspace.update_in(cx, GitPanel::new);
+    await_git_panel_entries(&panel, cx).await;
+    panel.read_with(cx, |panel, cx| {
+        assert_eq!(
+            panel.section_diff_stats.get(&Section::Staged),
+            Some(&DiffStat {
+                added: 2,
+                deleted: 4,
+            })
+        );
+        assert_eq!(
+            panel.section_diff_stats.get(&Section::Unstaged),
+            Some(&DiffStat {
+                added: 4,
+                deleted: 3,
+            })
+        );
+        assert!(
+            panel
+                .render_section_diff_stat(Section::Staged, cx)
+                .is_some()
+        );
+        assert!(
+            panel
+                .render_section_diff_stat(Section::Unstaged, cx)
+                .is_some()
+        );
+    });
+
+    set_git_panel_settings(cx, GitPanelGroupBy::Staging, false);
+    await_git_panel_entries(&panel, cx).await;
+    panel.read_with(cx, |panel, cx| {
+        assert!(
+            panel
+                .render_section_diff_stat(Section::Staged, cx)
+                .is_none()
+        );
+    });
+
+    set_git_panel_settings(cx, GitPanelGroupBy::Status, true);
+    await_git_panel_entries(&panel, cx).await;
+    panel.read_with(cx, |panel, _| {
+        assert!(panel.section_diff_stats.is_empty());
+    });
+}

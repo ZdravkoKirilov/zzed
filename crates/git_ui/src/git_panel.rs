@@ -1,6 +1,8 @@
 mod branch_mode;
 // Zzed: the header's Refresh Git Status button.
 mod zzed_refresh;
+// Zzed: line counts on the Staged and Unstaged headers.
+mod zzed_section_diff_stats;
 // Zzed: the branch's GitHub pull request, its checks and merge actions.
 pub mod zzed_pull_request;
 
@@ -1330,6 +1332,8 @@ pub struct GitPanel {
     entry_count: usize,
     changes_count: usize,
     diff_stat_total: DiffStat,
+    // Zzed: line counts on the Staged and Unstaged headers.
+    section_diff_stats: HashMap<Section, DiffStat>,
     new_staged_count: usize,
     pending_commit: Option<Task<()>>,
     pending_remote_operation: Option<RemoteOperationKind>,
@@ -1782,6 +1786,7 @@ impl GitPanel {
                 new_staged_count: 0,
                 changes_count: 0,
                 diff_stat_total: DiffStat::default(),
+                section_diff_stats: HashMap::default(),
                 pending_commit: None,
                 pending_remote_operation: None,
                 amend_pending,
@@ -6400,6 +6405,8 @@ impl GitPanel {
                 .iter()
                 .map(|(section, entries)| (*section, entries.len())),
         );
+        // Zzed: line counts on the Staged and Unstaged headers.
+        self.update_section_diff_stats(&section_entries);
         let show_when_empty = |section: Section| {
             group_by_staging_state
                 && has_any_section_entries
@@ -9095,6 +9102,8 @@ impl GitPanel {
                             .size(LabelSize::Small),
                     ),
             )
+            // Zzed: line counts on the Staged and Unstaged headers.
+            .children(self.render_section_diff_stat(section, cx))
             .when(file_count > 0, |this| {
                 this.child(Chip::new(file_count.to_string()).label_color(Color::Muted))
             })
