@@ -820,3 +820,24 @@ message SearchCommits {
 message SearchCommitsResponse {
   repeated string shas = 1;
 }
+
+// Zzed: compares the working tree with the snapshot stored under snapshot_id, then stores
+// the current state there for the next comparison.
+message ZzedTrackChanges {
+  uint64 project_id = 1;
+  uint64 repository_id = 2;
+  uint64 snapshot_id = 3;
+  // Only report files written in this many milliseconds. Unset starts a new snapshot and
+  // reports nothing.
+  optional uint64 within_ms = 4;
+}
+
+message ZzedTrackChangesResponse {
+  repeated ZzedChangedFile files = 1;
+}
+
+message ZzedChangedFile {
+  string path = 1;
+  // Unset if the file didn't exist.
+  optional string old_text = 2;
+}

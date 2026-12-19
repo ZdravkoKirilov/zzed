@@ -75,6 +75,35 @@ impl ActionLog {
         cx.notify();
     }
 
+    /// Zzed: the external agent created this file, and we only found out afterwards. Track it
+    /// as a new file, so rejecting it deletes it.
+    pub fn set_external_agent_created(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
+        if let Some(linked_action_log) = &self.linked_action_log {
+            linked_action_log.update(cx, |log, cx| {
+                log.set_external_agent_created(buffer.clone(), cx)
+            });
+        }
+        let tracked_buffer = self.track_buffer_internal(buffer, false, cx);
+        tracked_buffer.status = TrackedBufferStatus::Created {
+            existing_file_content: None,
+        };
+        tracked_buffer.diff_base = Rope::default();
+        tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+        cx.notify();
+    }
+
+    /// Zzed: the buffers with agent changes to review, with the text each is compared to.
+    pub fn external_agent_edit_bases(&self, cx: &App) -> HashMap<Entity<Buffer>, Rope> {
+        self.tracked_buffers
+            .iter()
+            .filter(|(buffer, tracked)| {
+                !matches!(tracked.status, TrackedBufferStatus::Deleted)
+                    && self.has_agent_changes(buffer, cx)
+            })
+            .map(|(buffer, tracked)| (buffer.clone(), tracked.diff_base.clone()))
+            .collect()
+    }
+
     /// Zzed: whether the buffer's text differs from the text the agent started from, that
     /// is, whether there's an agent change for the user to review. Unlike the review diff,
     /// this doesn't wait for a background diff to finish.

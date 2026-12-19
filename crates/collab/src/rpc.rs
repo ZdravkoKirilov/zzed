@@ -375,6 +375,7 @@ impl Server {
             .add_request_handler(forward_read_only_project_request::<proto::RefreshGitRepositories>)
             .add_request_handler(forward_read_only_project_request::<proto::LoadGitFileBytes>)
             .add_request_handler(forward_read_only_project_request::<proto::ZzedRefreshPaths>)
+            .add_request_handler(forward_read_only_project_request::<proto::ZzedTrackChanges>)
             .add_request_handler(forward_read_only_project_request::<proto::BlameBufferAtRevision>)
             .add_request_handler(forward_read_only_project_request::<proto::OpenUnstagedDiff>)
             .add_request_handler(forward_read_only_project_request::<proto::OpenUncommittedDiff>)

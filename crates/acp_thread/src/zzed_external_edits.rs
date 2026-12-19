@@ -25,11 +25,13 @@
 use crate::{
     AcpThread, AcpThreadEvent, AgentThreadEntry, PreparedToolCallContent, ToolCall,
     ToolCallContent, ToolCallOrigin, ToolCallStatus, ToolCallText,
+    zzed_shell_edits::may_run_commands,
 };
 use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
 use collections::{HashMap, HashSet};
-use gpui::{App, Context, Entity, Subscription, Task};
+use gpui::{App, AsyncApp, Context, Entity, Subscription, Task};
 use language::{Buffer, BufferEvent};
+use project::Project;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -71,6 +73,17 @@ impl AcpThread {
         event: &AcpThreadEvent,
         cx: &mut Context<Self>,
     ) {
+        // Reopening a thread replays its old tool calls (Claude Code replays edits as
+        // pending, then completed). Keep/Reject decisions aren't saved, so tracking them
+        // would bring back edits the user already kept. Only track edits made during a live
+        // turn; a subagent's turn runs on its parent thread. ACP v2 agents report their own
+        // activity instead of running a turn here.
+        let live_turn = self.running_turn.is_some()
+            || self.activity.in_progress()
+            || self.parent_session_id.is_some();
+        if live_turn && !matches!(event, AcpThreadEvent::Stopped { .. }) {
+            self.zzed_begin_shell_tracking(cx);
+        }
         let ix = match event {
             AcpThreadEvent::EntryUpdated(ix) => *ix,
             AcpThreadEvent::NewEntry => self.entries.len().saturating_sub(1),
@@ -86,6 +99,7 @@ impl AcpThread {
                 for id in ids {
                     self.zzed_finish_external_edit(&id, cx);
                 }
+                self.zzed_end_shell_tracking(cx);
                 return;
             }
             _ => return,
@@ -103,11 +117,13 @@ impl AcpThread {
         };
         let id = call.id.clone();
         let status = call.status();
-        // Reopening a thread replays its old tool calls (Claude Code replays edits as
-        // pending, then completed). Keep/Reject decisions aren't saved, so tracking them
-        // would bring back edits the user already kept. Only track edits made during a live
-        // turn; a subagent's turn runs on its parent thread.
-        let live_turn = self.running_turn.is_some() || self.parent_session_id.is_some();
+        let names_files = !edited_paths(call, cx).is_empty();
+        if live_turn && !names_files && may_run_commands(call) {
+            self.zzed_handle_shell_command(id.clone(), status, cx);
+        }
+        let Some(AgentThreadEntry::ToolCall(call)) = self.entries.get(ix) else {
+            return;
+        };
         match status {
             ToolCallStatus::Pending
             | ToolCallStatus::InProgress
@@ -240,13 +256,8 @@ impl AcpThread {
             // watcher. Skip it if the user has unsaved changes, so we never drop them.
             // `Buffer::reload` only reads local files; the project also reloads a remote
             // (SSH, WSL) buffer from the remote server's disk.
-            let reload = project.update(cx, |project, cx| {
-                (!buffer.read(cx).is_dirty())
-                    .then(|| project.reload_buffers(HashSet::from_iter([buffer.clone()]), true, cx))
-            });
-            if let Some(reload) = reload
-                && let Err(error) = reload.await
-            {
+            let is_dirty = buffer.read_with(cx, |buffer, _| buffer.is_dirty());
+            if !is_dirty && let Err(error) = reload_from_disk(&project, &buffer, cx).await {
                 log::warn!("zzed: couldn't reload {path:?} after an agent edit: {error:#}");
             }
             this.update(cx, |this, cx| {
@@ -459,6 +470,28 @@ impl AcpThread {
         self.action_log.update(cx, |log, cx| {
             log.end_external_agent_edit(late_write.buffer, cx)
         });
+    }
+}
+
+/// Reloads a buffer the agent wrote to. The file watcher noticing the same write starts its
+/// own reload, which cancels ours, so try again: returning early would end the agent's edit
+/// before its text arrives.
+pub(crate) async fn reload_from_disk(
+    project: &Entity<Project>,
+    buffer: &Entity<Buffer>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let mut attempts = 3;
+    loop {
+        attempts -= 1;
+        let reload = project.update(cx, |project, cx| {
+            project.reload_buffers(HashSet::from_iter([buffer.clone()]), true, cx)
+        });
+        match reload.await {
+            Ok(_) => return Ok(()),
+            Err(error) if attempts == 0 => return Err(error),
+            Err(_) => {}
+        }
     }
 }
 

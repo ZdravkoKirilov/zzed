@@ -12,6 +12,7 @@ pub mod notices;
 pub mod prompt_capabilities;
 pub mod subagents;
 mod zzed_external_edits;
+mod zzed_shell_edits;
 mod zzed_fork;
 mod zzed_session_titles;
 mod zzed_transcript;
@@ -3957,6 +3958,8 @@ pub struct AcpThread {
     _idle_sleep_subscriptions: Vec<Subscription>,
     /// Zzed: files that agents writing straight to disk are editing right now.
     zzed_external_edits: zzed_external_edits::ExternalEdits,
+    /// Zzed: files that agents change with shell commands.
+    zzed_shell_edits: zzed_shell_edits::ShellEdits,
     _zzed_external_edits_subscription: Subscription,
     terminals: HashMap<acp_v2::TerminalId, Entity<Terminal>>,
     pending_terminal_output: HashMap<acp_v2::TerminalId, Vec<Vec<u8>>>,
@@ -4339,6 +4342,7 @@ impl AcpThread {
                 idle_sleep_event_subscription,
             ],
             zzed_external_edits: Default::default(),
+            zzed_shell_edits: Default::default(),
             _zzed_external_edits_subscription: zzed_external_edits_subscription,
             terminals: HashMap::default(),
             pending_terminal_output: HashMap::default(),

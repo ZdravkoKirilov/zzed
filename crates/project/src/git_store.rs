@@ -5,7 +5,10 @@ pub mod job_debug_queue;
 pub mod pending_op;
 // Zzed: rescanning on demand and reading raw file versions (image diffs).
 mod zzed_git_files;
+// Zzed: which files changed on disk since an agent's last shell command.
+mod zzed_track_changes;
 pub use zzed_git_files::GitFileVersion;
+pub use zzed_track_changes::ZzedChangedFile;
 
 use crate::{
     Project, ProjectEnvironment, ProjectItem, ProjectPath,
@@ -124,6 +127,7 @@ pub struct GitStore {
     buffer_ids_by_index_text_buffer_id: HashMap<BufferId, BufferId>,
     shared_diffs: HashMap<proto::PeerId, HashMap<BufferId, SharedDiffs>>,
     object_read_limiter: Arc<Semaphore>,
+    zzed_snapshots: zzed_track_changes::Snapshots,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1205,6 +1209,7 @@ impl GitStore {
             loading_diffs: HashMap::default(),
             shared_diffs: HashMap::default(),
             object_read_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_OBJECT_READS)),
+            zzed_snapshots: Default::default(),
             diffs: HashMap::default(),
             buffer_ids_by_index_text_buffer_id: HashMap::default(),
         }
@@ -1253,6 +1258,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_tree_diff);
         client.add_entity_request_handler(Self::handle_get_blob_content);
         client.add_entity_request_handler(Self::handle_load_git_file_bytes);
+        client.add_entity_request_handler(Self::handle_zzed_track_changes);
         client.add_entity_request_handler(Self::handle_load_commit_template);
         client.add_entity_request_handler(Self::handle_open_unstaged_diff);
         client.add_entity_request_handler(Self::handle_open_uncommitted_diff);
