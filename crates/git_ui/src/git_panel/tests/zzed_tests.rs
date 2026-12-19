@@ -154,6 +154,13 @@ async fn test_section_diff_stats_split_staged_and_unstaged_lines(cx: &mut TestAp
         );
     });
 
+    // partial.rs is +1 -4 and unstaged.rs +3 -1 from HEAD to the working tree.
+    let full_total = DiffStat {
+        added: 4,
+        deleted: 5,
+    };
+    panel.read_with(cx, |panel, _| assert_eq!(panel.diff_stat_total, full_total));
+
     set_git_panel_settings(cx, GitPanelGroupBy::Staging, false);
     await_git_panel_entries(&panel, cx).await;
     panel.read_with(cx, |panel, cx| {
@@ -168,5 +175,6 @@ async fn test_section_diff_stats_split_staged_and_unstaged_lines(cx: &mut TestAp
     await_git_panel_entries(&panel, cx).await;
     panel.read_with(cx, |panel, _| {
         assert!(panel.section_diff_stats.is_empty());
+        assert_eq!(panel.diff_stat_total, full_total);
     });
 }

@@ -1,6 +1,12 @@
 use super::*;
 
 impl GitPanel {
+    /// The file's lines changed since `HEAD`, whichever section the entry was listed in.
+    pub(super) fn full_diff_stat(entry: &GitStatusEntry, repo: &Repository) -> Option<DiffStat> {
+        repo.status_for_path(&entry.repo_path)
+            .and_then(|status| status.diff_stat)
+    }
+
     pub(super) fn update_section_diff_stats(
         &mut self,
         section_entries: &[(Section, Vec<GitStatusEntry>)],

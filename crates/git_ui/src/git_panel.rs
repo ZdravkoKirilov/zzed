@@ -6679,7 +6679,8 @@ impl GitPanel {
         let change_entries = self.change_entries.iter().cloned().collect::<Vec<_>>();
         for status_entry in change_entries {
             self.entry_count += 1;
-            if let Some(diff_stat) = status_entry.diff_stat {
+            // Zzed: grouped by staging, the entry only has its staged lines.
+            if let Some(diff_stat) = Self::full_diff_stat(&status_entry, repo) {
                 self.diff_stat_total.added =
                     self.diff_stat_total.added.saturating_add(diff_stat.added);
                 self.diff_stat_total.deleted = self
