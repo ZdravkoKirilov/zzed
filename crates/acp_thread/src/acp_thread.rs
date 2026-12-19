@@ -13,6 +13,7 @@ pub mod prompt_capabilities;
 pub mod subagents;
 mod zzed_external_edits;
 mod zzed_fork;
+mod zzed_session_titles;
 mod zzed_transcript;
 pub use zzed_transcript::{ZZED_MAX_TRANSCRIPT_BYTES, ZzedForkHandover, zzed_live_thread};
 mod submission;

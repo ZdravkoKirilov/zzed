@@ -634,13 +634,19 @@ impl AgentSessionInfoUpdate {
 }
 
 impl From<acp_v1::SessionInfoUpdate> for AgentSessionInfoUpdate {
-    fn from(update: acp_v1::SessionInfoUpdate) -> Self {
+    fn from(mut update: acp_v1::SessionInfoUpdate) -> Self {
+        // Zzed: keep Muse's random codenames out of chat titles.
+        update.title =
+            crate::zzed_session_titles::without_codename(update.title, update.meta.as_ref());
         Self::V1(update)
     }
 }
 
 impl From<acp_v2::SessionInfoUpdate> for AgentSessionInfoUpdate {
-    fn from(update: acp_v2::SessionInfoUpdate) -> Self {
+    fn from(mut update: acp_v2::SessionInfoUpdate) -> Self {
+        // Zzed: keep Muse's random codenames out of chat titles.
+        update.title =
+            crate::zzed_session_titles::without_codename(update.title, update.meta.value());
         Self::V2(update)
     }
 }
