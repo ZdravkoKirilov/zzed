@@ -1,3 +1,5 @@
+mod zzed_agent_thread_entry; // Zzed
+
 use crate::{
     Copy, CopyAndTrim, CopyPermalinkToLine, Cut, DisplayPoint, DisplaySnapshot, Editor,
     EvaluateSelectedText, FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation,
@@ -292,12 +294,8 @@ pub fn deploy_context_menu(
                     }),
                 )
                 .when(!disable_ai && has_selections, |this| {
-                    this.action("Add to Agent Thread", Box::new(AddSelectionToThread))
-                        // Zzed: choose which open thread gets the selection.
-                        .action(
-                            "Add to Agent Thread…",
-                            Box::new(zed_actions::agent::AddSelectionToThreadPicker),
-                        )
+                    // Zzed: one entry that can also pick another open thread.
+                    zzed_agent_thread_entry::add(this, focus.as_ref())
                 })
                 .separator()
                 .action("Cut", Box::new(Cut))
