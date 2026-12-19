@@ -14,21 +14,19 @@ use acp_thread::AcpThread;
 use agent_client_protocol::v2::schema as acp;
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result};
-use fs::Fs;
 use futures::StreamExt as _;
 use gpui::{
     Action, App, AsyncWindowContext, Context, Entity, SharedString, Task, TaskExt as _, WeakEntity,
-    Window, actions,
+    Window,
 };
 use language_model::{
     CompletionIntent, LanguageModel, LanguageModelProvider, LanguageModelProviderId,
     LanguageModelRegistry, LanguageModelRequest, LanguageModelRequestMessage, Role,
 };
-use language_model_selector::{language_model_picker, toggle_in_settings};
 use project::{AgentId, Project};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use settings::{Settings as _, update_settings_file};
+use settings::Settings as _;
 use ui::ContextMenu;
 use util::ResultExt as _;
 use workspace::Workspace;
@@ -39,30 +37,17 @@ use crate::thread_metadata_store::ThreadMetadataStore;
 use crate::zzed_thread_reference::{thread_reference_link, thread_transcript};
 use crate::{Agent, AgentInitialContent, AgentThreadSource, ConversationView};
 
-/// Starts a new thread that continues the focused one (a thread tab, else the
-/// agent panel's thread), with that thread attached to the message.
+/// Asks for an agent and for what to carry over, then starts a new thread that
+/// continues the focused one (a thread tab, else the agent panel's thread).
 #[derive(Clone, Default, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = agent)]
 #[serde(deny_unknown_fields)]
 pub struct ContinueInNewThread {
-    /// The agent for the new thread, e.g. "zed-agent" or an external agent's
+    /// The agent the dialog starts on, e.g. "zed-agent" or an external agent's
     /// id. Defaults to the old thread's agent.
     #[serde(default)]
     pub agent: Option<SharedString>,
 }
-
-actions!(
-    agent,
-    [
-        /// Picks the model that writes handoff summaries for "Continue in New
-        /// Chat". Without one, the new chat gets the earlier thread's
-        /// condensed transcript.
-        SelectHandoffSummaryModel,
-        /// Makes "Continue in New Chat" use the earlier thread's condensed
-        /// transcript instead of a model-written summary.
-        UseTranscriptForHandoffs,
-    ]
-);
 
 const HANDOFF_SUMMARY_PROMPT: &str = "\
 Below is the transcript of an earlier conversation between a user and a coding agent. \
@@ -90,88 +75,25 @@ Transcript:
 
 ";
 
-/// The configured handoff model, if any. `Err` when one is configured but
-/// isn't available, so the caller can say so.
-fn handoff_summary_model(
-    cx: &App,
-) -> Option<Result<(LanguageModel, Arc<dyn LanguageModelProvider>)>> {
+/// A model that writes a handoff summary, with its provider.
+type SummaryModel = (LanguageModel, Arc<dyn LanguageModelProvider>);
+
+/// The model that wrote the last handoff summary; `None` when the last
+/// continued chat got the transcript, or when the model is no longer available.
+fn last_summary_model(cx: &App) -> Option<LanguageModel> {
     let selection = AgentSettings::get_global(cx)
         .handoff_summary_model
         .clone()?;
     let provider_id = LanguageModelProviderId(selection.provider.0.clone().into());
-    let Some(provider) = LanguageModelRegistry::read_global(cx).provider(&provider_id) else {
-        return Some(Err(anyhow::anyhow!(
-            "provider \"{}\" isn't available",
-            selection.provider.0
-        )));
-    };
-    let model = provider
+    LanguageModelRegistry::read_global(cx)
+        .provider(&provider_id)?
         .provided_models(cx)
         .into_iter()
-        .find(|model| model.id().0.as_ref() == selection.model);
-    Some(match model {
-        Some(model) => Ok((model, provider)),
-        None => Err(anyhow::anyhow!(
-            "model \"{}\" isn't available from \"{}\"",
-            selection.model,
-            selection.provider.0
-        )),
-    })
+        .find(|model| model.id().0.as_ref() == selection.model)
 }
 
-pub(super) fn select_handoff_summary_model(
-    workspace: &mut Workspace,
-    _: &SelectHandoffSummaryModel,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let fs = workspace.app_state().fs.clone();
-    workspace.toggle_modal(window, cx, move |window, cx| {
-        let focus_handle = cx.focus_handle();
-        language_model_picker(
-            |cx| {
-                handoff_summary_model(cx)
-                    .and_then(|model| model.ok())
-                    .map(|(model, _)| model)
-            },
-            {
-                let fs = fs.clone();
-                move |model, cx| {
-                    let provider = model.provider_id().0.to_string();
-                    let model_id = model.id().0.to_string();
-                    update_settings_file(fs.clone(), cx, move |settings, _cx| {
-                        settings
-                            .agent
-                            .get_or_insert_default()
-                            .set_handoff_summary_model(provider, model_id);
-                    });
-                }
-            },
-            move |model, should_be_favorite, cx| {
-                toggle_in_settings(model, should_be_favorite, fs.clone(), cx)
-            },
-            // The popover style draws the elevated background; the embedded
-            // one expects a container that a workspace modal doesn't give.
-            true,
-            focus_handle,
-            window,
-            cx,
-        )
-    });
-}
-
-pub(super) fn use_transcript_for_handoffs(
-    _: &mut Workspace,
-    _: &UseTranscriptForHandoffs,
-    _window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    update_settings_file(<dyn Fs>::global(cx), cx, |settings, _cx| {
-        if let Some(agent) = settings.agent.as_mut() {
-            agent.handoff_summary_model = None;
-        }
-    });
-}
+#[path = "zzed_continue_dialog.rs"]
+pub(crate) mod zzed_continue_dialog;
 
 /// Where the new thread opens.
 #[derive(Clone, Copy)]
@@ -222,7 +144,7 @@ impl ContinueSource {
 
 /// Workspace action: continues the agent panel's thread. A focused thread tab
 /// handles the action itself first (see `ZzedThreadTab::continue_in_new_thread`).
-pub(super) fn continue_panel_thread(
+pub(in crate::agent_panel) fn continue_panel_thread(
     workspace: &mut Workspace,
     action: &ContinueInNewThread,
     window: &mut Window,
@@ -238,14 +160,11 @@ pub(super) fn continue_panel_thread(
     else {
         return;
     };
-    // Runs inside the workspace's update, so the project is passed in rather
-    // than read from the workspace.
-    let project = workspace.project().downgrade();
-    continue_thread(
+    let agent = agent_from_action(action);
+    zzed_continue_dialog::open(
         workspace.weak_handle(),
-        project,
         source,
-        agent_from_action(action),
+        agent,
         Place::Panel,
         window,
         cx,
@@ -262,19 +181,15 @@ impl ZzedThreadTab {
         let Some(source) = ContinueSource::from_open_thread(&self.conversation_view, cx) else {
             return;
         };
-        let workspace = self.workspace.clone();
         let agent = agent_from_action(action);
-        // Adding a tab reads the other tabs, this one included, which is
-        // being updated right now.
-        window.defer(cx, move |window, cx| {
-            let Some(project) = workspace
-                .upgrade()
-                .map(|workspace| workspace.read(cx).project().downgrade())
-            else {
-                return;
-            };
-            continue_thread(workspace, project, source, agent, Place::Tab, window, cx);
-        });
+        zzed_continue_dialog::open(
+            self.workspace.clone(),
+            source,
+            agent,
+            Place::Tab,
+            window,
+            cx,
+        );
     }
 }
 
@@ -285,74 +200,26 @@ fn agent_from_action(action: &ContinueInNewThread) -> Option<Agent> {
         .map(|agent_id| Agent::from(AgentId::new(agent_id)))
 }
 
-/// Adds "Continue in New Chat" and a "Continue in New Chat With" submenu of
-/// agents to a menu. The new thread opens in the agent panel.
+/// Adds "Continue in New Chat…" to a menu. The new thread opens in the agent
+/// panel.
 pub fn extend_menu_with_continue(
     menu: ContextMenu,
     workspace: &WeakEntity<Workspace>,
     source: Option<ContinueSource>,
-    cx: &App,
 ) -> ContextMenu {
     let Some(source) = source else {
         return menu;
     };
-    let Some(strong_workspace) = workspace.upgrade() else {
-        return menu;
-    };
-    let project = strong_workspace.read(cx).project().clone();
-    let agents = installed_agents(&project, cx);
-    let project = project.downgrade();
-    let menu = menu.entry("Continue in New Chat", None, {
-        let workspace = workspace.clone();
-        let project = project.clone();
-        let source = source.clone();
-        move |window, cx| {
-            continue_thread(
-                workspace.clone(),
-                project.clone(),
-                source.clone(),
-                None,
-                Place::Panel,
-                window,
-                cx,
-            );
-        }
-    });
     let workspace = workspace.clone();
-    menu.submenu("Continue in New Chat With", move |mut menu, _window, cx| {
-        for (agent, label, icon_path) in &agents {
-            let workspace = workspace.clone();
-            let project = project.clone();
-            let source = source.clone();
-            let agent = agent.clone();
-            menu = menu.item(
-                new_thread_menu_entry(label.clone(), icon_path.clone(), None).handler(
-                    move |window, cx| {
-                        continue_thread(
-                            workspace.clone(),
-                            project.clone(),
-                            source.clone(),
-                            Some(agent.clone()),
-                            Place::Panel,
-                            window,
-                            cx,
-                        );
-                    },
-                ),
-            );
-        }
-        let summary_label = match handoff_summary_model(cx) {
-            Some(Ok((model, _))) => format!("Handoff Summary: {}…", model.name().0),
-            Some(Err(_)) => "Handoff Summary: unavailable model…".to_string(),
-            None => "Handoff Summary: transcript…".to_string(),
-        };
-        menu = menu
-            .separator()
-            .action(summary_label, Box::new(SelectHandoffSummaryModel));
-        if handoff_summary_model(cx).is_some() {
-            menu = menu.action("Use Transcript Instead", Box::new(UseTranscriptForHandoffs));
-        }
-        menu
+    menu.entry("Continue in New Chat…", None, move |window, cx| {
+        zzed_continue_dialog::open(
+            workspace.clone(),
+            source.clone(),
+            None,
+            Place::Panel,
+            window,
+            cx,
+        );
     })
 }
 
@@ -363,7 +230,8 @@ fn continue_thread(
     workspace: WeakEntity<Workspace>,
     project: WeakEntity<Project>,
     source: ContinueSource,
-    agent: Option<Agent>,
+    agent: Agent,
+    summary_model: Option<SummaryModel>,
     place: Place,
     window: &mut Window,
     cx: &mut App,
@@ -371,7 +239,16 @@ fn continue_thread(
     let transcript = thread_transcript(&source.session_id, &project, cx).unwrap_or_else(|| {
         Task::ready(format!("[Thread \"{}\" could not be found]", source.title))
     });
-    continue_with_transcript(workspace, source, transcript, agent, place, window, cx);
+    continue_with_transcript(
+        workspace,
+        source,
+        transcript,
+        agent,
+        summary_model,
+        place,
+        window,
+        cx,
+    );
 }
 
 /// Zzed "Fork into" another agent: a new chat whose message editor holds `thread`
@@ -413,20 +290,12 @@ fn continue_with_transcript(
     workspace: WeakEntity<Workspace>,
     source: ContinueSource,
     transcript: Task<String>,
-    agent: Option<Agent>,
+    agent: Agent,
+    summary_model: Option<SummaryModel>,
     place: Place,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let agent = agent.unwrap_or_else(|| source.agent.clone());
-    let summary_model = match handoff_summary_model(cx) {
-        Some(Ok(model)) => Some(model),
-        Some(Err(error)) => {
-            show_handoff_error(&workspace, format!("Using the transcript: {error}"), cx);
-            None
-        }
-        None => None,
-    };
     window
         .spawn(cx, async move |cx| {
             let Some((model, provider)) = summary_model else {

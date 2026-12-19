@@ -6946,7 +6946,6 @@ impl Sidebar {
                             session_id.clone(),
                             markdown_title.clone().unwrap_or_default(),
                             agent_id.clone(),
-                            _cx,
                         );
 
                         menu.separator().entry("Archive Thread", None, {

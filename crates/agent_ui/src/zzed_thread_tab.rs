@@ -25,7 +25,7 @@ use serde::Deserialize;
 use ui::{
     ActiveTheme as _, ButtonCommon as _, Clickable as _, Color, ContextMenu, ContextMenuEntry,
     FluentBuilder as _, Icon, IconButton, IconName, IconSize, InteractiveElement as _, Label,
-    LabelCommon as _, Tooltip, h_flex,
+    LabelCommon as _, Toggleable as _, Tooltip, h_flex,
 };
 use util::ResultExt as _;
 use workspace::item::{Item, ItemEvent, SerializableItem, TabContentParams};
@@ -68,18 +68,6 @@ pub struct NewThreadInTab {
     pub agent: Option<SharedString>,
 }
 
-/// Starts a new ephemeral agent thread in a center tab: it stays out of the
-/// sidebar and history, and is deleted when its tab is closed.
-#[derive(Clone, Default, PartialEq, Deserialize, JsonSchema, Action)]
-#[action(namespace = agent)]
-#[serde(deny_unknown_fields)]
-pub struct NewEphemeralThreadInTab {
-    /// The agent id, e.g. "zed-agent" or an external agent's id. Defaults to
-    /// the agent selected in the agent panel.
-    #[serde(default)]
-    pub agent: Option<SharedString>,
-}
-
 /// How long a closed ephemeral thread can be brought back before it's deleted.
 /// A little longer than the toast, so Undo can't race the deletion.
 const DISCARD_DELAY: Duration = Duration::from_secs(6);
@@ -101,7 +89,7 @@ pub(crate) fn extend_panel_menu(
     };
     let menu = menu.action("Open Thread in Tab", Box::new(OpenThreadInTab));
     let source = ContinueSource::from_open_thread(conversation_view, cx);
-    extend_menu_with_continue(menu, workspace, source, cx).separator()
+    extend_menu_with_continue(menu, workspace, source).separator()
 }
 
 #[path = "zzed_thread_target.rs"]
@@ -139,13 +127,8 @@ pub(super) fn init(cx: &mut App) {
                 })
                 .register_action(zzed_thread_target::toggle_picker)
                 .register_action(zzed_continue_thread::continue_panel_thread)
-                .register_action(zzed_continue_thread::select_handoff_summary_model)
-                .register_action(zzed_continue_thread::use_transcript_for_handoffs)
                 .register_action(|workspace, action: &NewThreadInTab, window, cx| {
-                    new_thread_in_tab(workspace, action.agent.clone(), false, window, cx);
-                })
-                .register_action(|workspace, action: &NewEphemeralThreadInTab, window, cx| {
-                    new_thread_in_tab(workspace, action.agent.clone(), true, window, cx);
+                    new_thread_in_tab(workspace, action.agent.clone(), window, cx);
                 });
         },
     )
@@ -175,10 +158,10 @@ fn extend_new_item_menu(
 
     let mut menu = menu.separator().header("New Agent Thread in Tab");
 
-    for (agent, label, icon_path) in &agents {
+    for (agent, label, icon_path) in agents {
         // The selected agent's entry carries the argument-less action, so the
         // menu shows its keybinding.
-        let action = if *agent == selected_agent {
+        let action = if agent == selected_agent {
             NewThreadInTab::default()
         } else {
             NewThreadInTab {
@@ -186,31 +169,12 @@ fn extend_new_item_menu(
             }
         };
         menu = menu.item(new_thread_menu_entry(
-            label.clone(),
-            icon_path.clone(),
+            label,
+            icon_path,
             Some(action.boxed_clone()),
         ));
     }
-    menu.submenu(
-        "New Ephemeral Thread in Tab",
-        move |mut menu, _window, _cx| {
-            for (agent, label, icon_path) in &agents {
-                let action = if *agent == selected_agent {
-                    NewEphemeralThreadInTab::default()
-                } else {
-                    NewEphemeralThreadInTab {
-                        agent: Some(agent.id().0),
-                    }
-                };
-                menu = menu.item(new_thread_menu_entry(
-                    label.clone(),
-                    icon_path.clone(),
-                    Some(action.boxed_clone()),
-                ));
-            }
-            menu
-        },
-    )
+    menu
 }
 
 /// Zed Agent first, then the external agents by name: the list the agent
@@ -277,7 +241,6 @@ fn new_thread_menu_entry(
 fn new_thread_in_tab(
     workspace: &mut Workspace,
     agent: Option<SharedString>,
-    ephemeral: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -290,10 +253,6 @@ fn new_thread_in_tab(
     }) else {
         return;
     };
-    if ephemeral {
-        let thread_id = conversation_view.read(cx).thread_id;
-        set_ephemeral(thread_id, true, cx);
-    }
     add_tab(workspace, conversation_view, window, cx);
 }
 
@@ -494,7 +453,6 @@ pub fn extend_sidebar_thread_menu(
     session_id: agent_client_protocol::v2::schema::SessionId,
     title: SharedString,
     agent_id: AgentId,
-    cx: &App,
 ) -> ContextMenu {
     menu = menu.entry("Copy Thread Reference", None, {
         let session_id = session_id.clone();
@@ -515,7 +473,6 @@ pub fn extend_sidebar_thread_menu(
         menu,
         &thread_workspace.downgrade(),
         Some(ContinueSource::from_history(session_id, title, agent_id)),
-        cx,
     );
     menu.entry("Open in Tab", None, move |window, cx| {
         open_thread_in_tab(&thread_workspace, thread_id, window, cx);
@@ -544,7 +501,7 @@ pub fn open_thread_in_tab(
     });
 }
 
-fn open_active_panel_thread_in_tab(
+pub(super) fn open_active_panel_thread_in_tab(
     workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -1022,15 +979,27 @@ impl Item for ZzedThreadTab {
             .child(
                 h_flex()
                     .gap_1()
-                    .when(ephemeral, |this| {
+                    // Kept is the normal state, so only the selected tab offers
+                    // the switch; an ephemeral tab always shows its marker.
+                    .when(ephemeral || params.selected, |this| {
                         this.child(
                             IconButton::new("zzed-keep-thread", IconName::CountdownTimer)
                                 .icon_size(IconSize::XSmall)
                                 .icon_color(Color::Muted)
-                                .tooltip(Tooltip::text(
-                                    "Ephemeral: deleted when this tab closes. Click to keep it.",
-                                ))
-                                .on_click(move |_, window, cx| {
+                                .toggle_state(ephemeral)
+                                .selected_icon_color(Color::Warning)
+                                .tooltip(Tooltip::text(if ephemeral {
+                                    "Ephemeral: deleted when this tab closes. Click to keep it."
+                                } else {
+                                    "Make ephemeral: delete this chat when its tab closes."
+                                }))
+                                .on_click(move |event, window, cx| {
+                                    // The button appears under the pointer when a
+                                    // double-click selects a tab; its second click
+                                    // must not mark the chat for deletion.
+                                    if event.click_count() > 1 {
+                                        return;
+                                    }
                                     self_handle
                                         .update(cx, |this, cx| {
                                             this.toggle_keep(&ToggleKeepThread, window, cx)
@@ -1093,7 +1062,7 @@ impl Item for ZzedThreadTab {
                 Box::new(CopyThreadReference),
             ),
             (
-                "Continue in New Chat".into(),
+                "Continue in New Chat…".into(),
                 Box::new(ContinueInNewThread::default()),
             ),
             ("Move to Agent Panel".into(), Box::new(MoveThreadToPanel)),

@@ -66,3 +66,115 @@ async fn test_zzed_fork_from_an_earlier_turn_uses_its_cursor(cx: &mut TestAppCon
         format!("{source_session_id}-fork").into()
     );
 }
+
+#[gpui::test]
+async fn test_zzed_tab_toggle_switches_between_kept_and_ephemeral(cx: &mut TestAppContext) {
+    let (panel, mut cx) = setup_panel(cx).await;
+    cx.update(|_, cx| zzed_thread_tab::init(cx));
+    open_thread_with_custom_connection(&panel, StubAgentConnection::new(), &mut cx);
+    let thread_id = active_thread_id(&panel, &cx);
+    let workspace = panel.read_with(&cx, |panel, _| panel.workspace.clone());
+    workspace
+        .update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            zzed_thread_tab::open_active_panel_thread_in_tab(workspace, window, cx);
+        })
+        .expect("workspace");
+    cx.run_until_parked();
+    let is_ephemeral =
+        |cx: &VisualTestContext| cx.read(|cx| zzed_thread_tab::is_ephemeral(thread_id, cx));
+    assert!(!is_ephemeral(&cx), "new tabs are kept");
+
+    let toggle = cx
+        .debug_bounds("ICON-CountdownTimer")
+        .expect("the selected tab offers the toggle")
+        .center();
+    let click = |click_count: usize, cx: &mut VisualTestContext| {
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: toggle,
+            modifiers: Modifiers::none(),
+            button: gpui::MouseButton::Left,
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: toggle,
+            modifiers: Modifiers::none(),
+            button: gpui::MouseButton::Left,
+            click_count,
+        });
+        cx.run_until_parked();
+    };
+
+    click(2, &mut cx);
+    assert!(
+        !is_ephemeral(&cx),
+        "the second click of a double-click must not mark the chat for deletion"
+    );
+    click(1, &mut cx);
+    assert!(is_ephemeral(&cx));
+    click(1, &mut cx);
+    assert!(!is_ephemeral(&cx));
+}
+
+#[gpui::test]
+async fn test_zzed_continue_in_new_chat_dialog(cx: &mut TestAppContext) {
+    use zzed_thread_tab::zzed_continue_thread::zzed_continue_dialog::{
+        ContextTransfer, ContinueDialog,
+    };
+
+    let (panel, mut cx) = setup_panel(cx).await;
+    cx.update(|_, cx| install_custom_agent("my-agent", cx));
+    open_thread_with_custom_connection(&panel, StubAgentConnection::new(), &mut cx);
+    let (source_thread_id, source_agent) = panel.read_with(&cx, |panel, cx| {
+        let view = panel
+            .active_conversation_view()
+            .expect("conversation view")
+            .read(cx);
+        (view.thread_id, view.agent_key().clone())
+    });
+    let workspace = panel
+        .read_with(&cx, |panel, _| panel.workspace.upgrade())
+        .expect("workspace");
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.add_panel(panel.clone(), window, cx);
+        zzed_thread_tab::zzed_continue_thread::continue_panel_thread(
+            workspace,
+            &zzed_thread_tab::ContinueInNewThread::default(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let dialog = workspace
+        .update(&mut cx, |workspace, cx| {
+            workspace.active_modal::<ContinueDialog>(cx)
+        })
+        .expect("the dialog opens");
+    dialog.read_with(&cx, |dialog, _| {
+        assert_eq!(dialog.agent, source_agent);
+        assert_eq!(dialog.transfer, ContextTransfer::Transcript);
+    });
+    assert_eq!(
+        active_thread_id(&panel, &cx),
+        source_thread_id,
+        "nothing starts until the dialog is confirmed"
+    );
+
+    let chosen_agent = Agent::from(project::AgentId::new("my-agent"));
+    dialog.update(&mut cx, |dialog, cx| {
+        dialog.agent = chosen_agent.clone();
+        cx.notify();
+    });
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, cx| {
+        let view = panel
+            .active_conversation_view()
+            .expect("conversation view")
+            .read(cx);
+        assert_ne!(view.thread_id, source_thread_id);
+        assert_eq!(*view.agent_key(), chosen_agent);
+    });
+}
