@@ -723,8 +723,15 @@ pub(crate) fn render_buffer_header(
         cx.theme().window_background_appearance() == WindowBackgroundAppearance::Opaque;
     let show_header_background = opaque_window || colors.editor_subheader_background.is_opaque();
 
-    let show_open_file_button =
-        can_open_excerpts && relative_path.is_some() && (is_selected || header_hovered);
+    // Zzed: next to review controls the button stays put instead of popping in on hover.
+    let zzed_end_controls = editor_read
+        .addons
+        .values()
+        .filter_map(|addon| addon.zzed_render_buffer_header_end_controls(buffer, window, cx))
+        .collect::<Vec<_>>();
+    let show_open_file_button = can_open_excerpts
+        && relative_path.is_some()
+        && (is_selected || header_hovered || !zzed_end_controls.is_empty());
 
     let header = div()
         .id(("buffer-header", buffer_id.to_proto()))
@@ -944,10 +951,7 @@ pub(crate) fn render_buffer_header(
                         .child(
                             h_flex()
                                 .gap_2()
-                                // Zzed
-                                .children(editor_read.addons.values().filter_map(|addon| {
-                                    addon.zzed_render_buffer_header_end_controls(buffer, window, cx)
-                                }))
+                                .children(zzed_end_controls) // Zzed
                                 .when_some(diff_stat, |this, (added, removed)| {
                                     let ui_font_size =
                                         theme_settings::ThemeSettings::get_global(cx)
