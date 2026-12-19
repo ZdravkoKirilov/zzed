@@ -293,7 +293,11 @@ async fn run_gh(mut command: util::command::Command, body: &[u8]) -> Result<Valu
         })?;
     let mut stdin = child.stdin.take().context("gh has no stdin")?;
     // A `gh` that quits early closes the pipe; its own error says more than that.
-    let written = stdin.write_all(body).await;
+    // On Windows writes are buffered, and dropping stdin unflushed loses them.
+    let written = match stdin.write_all(body).await {
+        Ok(()) => stdin.flush().await,
+        error => error,
+    };
     drop(stdin);
     let output = child.output().await.context("Couldn't run gh")?;
     if !output.status.success() {
