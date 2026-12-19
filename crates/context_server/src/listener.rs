@@ -193,6 +193,35 @@ impl McpServer {
         );
     }
 
+    /// Zzed: the tools, for Zed's own agent, which calls them without a connection.
+    pub fn zzed_tools(&self) -> Vec<Tool> {
+        self.tools
+            .borrow()
+            .values()
+            .map(|registered| registered.tool.clone())
+            .collect()
+    }
+
+    /// Zzed: calls a tool on behalf of the thread `caller`.
+    pub fn zzed_call_tool(
+        &self,
+        name: &str,
+        mut arguments: serde_json::Value,
+        caller: &str,
+        cx: &mut AsyncApp,
+    ) -> Task<Result<ToolResponse<serde_json::Value>>> {
+        if arguments.is_null() {
+            arguments = json!({});
+        }
+        if let Some(arguments) = arguments.as_object_mut() {
+            arguments.insert(ZZED_CALLER_ARGUMENT.into(), json!(caller));
+        }
+        match self.tools.borrow().get(name) {
+            Some(registered) => (registered.handler)(Some(arguments), cx),
+            None => Task::ready(Err(anyhow::anyhow!("Tool not found: {name}"))),
+        }
+    }
+
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
@@ -411,6 +440,11 @@ impl McpServer {
         Ok(())
     }
 }
+
+/// Zzed: the server whose tools Zed's own agent gets.
+pub struct ZzedToolServerGlobal(pub Rc<McpServer>);
+
+impl gpui::Global for ZzedToolServerGlobal {}
 
 /// Zzed: the notification a bridge sends first to name the session it serves
 /// (see `askpass::zzed_mcp_bridge`).

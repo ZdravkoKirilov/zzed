@@ -28,6 +28,9 @@ mod terminal_tool;
 mod tool_permissions;
 mod web_search_tool;
 mod write_file_tool;
+mod zzed_coordination_tool;
+
+pub(crate) use zzed_coordination_tool::zzed_coordination_tools;
 
 use crate::AgentTool;
 use feature_flags::{

@@ -3,8 +3,8 @@
 //! message them, and start new chats, in this worktree or a fresh git
 //! worktree, with the agent, model and reasoning effort of its choice.
 //!
-//! Zed's own agent tools only reach Zed Agent, so the tools are served over
-//! MCP. Zed listens on a Unix socket; each session gets a stdio server that
+//! Zed Agent gets the tools directly; the others get them over MCP. Zed
+//! listens on a Unix socket; each session gets a stdio server that
 //! relays to it (`zed --zzed-mcp-bridge` here, `zzed-mcp-bridge` of the remote
 //! server over SSH or WSL, through a socket that leads back to this machine). The
 //! relay names its session first, so a call knows which thread made it.
@@ -27,7 +27,7 @@ use agent_servers::{ZzedSessionMcpServer, ZzedSessionMcpServerGlobal};
 use anyhow::{Context as _, Result, anyhow, bail};
 use collections::HashMap;
 use context_server::ContextServerCommand;
-use context_server::listener::{McpServer, McpServerTool, ToolResponse};
+use context_server::listener::{McpServer, McpServerTool, ToolResponse, ZzedToolServerGlobal};
 use context_server::types::{
     Implementation, InitializeParams, InitializeResponse, ProtocolVersion, ServerCapabilities,
     ToolAnnotations, ToolResponseContent, ToolsCapabilities, requests::Initialize,
@@ -101,12 +101,11 @@ pub(super) fn init(cx: &mut App) {
         server.add_tool(zzed_review_tools::ShowReviewChapterTool(state.clone()));
         server.add_tool(zzed_review_tools::ShowReviewCodeTool(state.clone()));
         let socket_path = server.socket_path().to_path_buf();
-        let host = SessionServer {
-            socket_path,
-            state,
-            _server: server,
-        };
-        cx.update(|cx| cx.set_global(ZzedSessionMcpServerGlobal(Rc::new(host))));
+        let host = SessionServer { socket_path, state };
+        cx.update(|cx| {
+            cx.set_global(ZzedSessionMcpServerGlobal(Rc::new(host)));
+            cx.set_global(ZzedToolServerGlobal(Rc::new(server)));
+        });
         anyhow::Ok(())
     })
     .detach_and_log_err(cx);
@@ -152,7 +151,6 @@ impl Drop for RemoteForward {
 struct SessionServer {
     socket_path: PathBuf,
     state: Rc<State>,
-    _server: McpServer,
 }
 
 impl ZzedSessionMcpServer for SessionServer {

@@ -4620,7 +4620,12 @@ impl Thread {
         let mut context_server_tools = Vec::new();
         let mut seen_tools = tools.keys().cloned().collect::<HashSet<_>>();
         let mut duplicate_tool_names = HashSet::default();
-        for (server_id, server_tools) in self.context_server_registry.read(cx).servers() {
+        // Zzed: subagents aren't threads of their own, so they can't take part.
+        let zzed_server = (!is_restricted && !self.is_subagent())
+            .then(|| crate::tools::zzed_coordination_tools(&self.id, cx));
+        let zzed_servers = zzed_server.iter().map(|(id, tools)| (id, tools));
+        let servers = self.context_server_registry.read(cx).servers();
+        for (server_id, server_tools) in servers.chain(zzed_servers) {
             for (tool_name, tool) in server_tools {
                 if profile.is_context_server_tool_enabled(&server_id.0, &tool_name) {
                     let tool_name: SharedString =
