@@ -1,3 +1,5 @@
+mod zzed_native_npx_agent;
+
 use std::{
     any::Any,
     path::{Path, PathBuf},
@@ -1214,6 +1216,7 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
         cx: &mut AsyncApp,
     ) -> Task<Result<ResolvedAgentServerCommand>> {
         let fs = self.fs.clone();
+        let launch_fs = fs.clone();
         let managed_resources = self.managed_resources.clone();
         let project_environment = self.project_environment.downgrade();
         let registry_id = self.registry_id.clone();
@@ -1250,12 +1253,18 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
             env.extend(extra_env);
             env.extend(settings_env);
 
-            let mut command_args = vec![installed.executable.to_string_lossy().into_owned()];
+            // Zzed: some packages, such as Droid, install a native binary as their bin.
+            let (program, mut command_args) = zzed_native_npx_agent::launch_command(
+                &launch_fs,
+                installed.node_binary,
+                installed.executable,
+            )
+            .await?;
             command_args.extend(args);
             command_args.extend(extra_args);
 
             let command = AgentServerCommand {
-                path: installed.node_binary,
+                path: program,
                 args: command_args,
                 env: Some(env),
             };
