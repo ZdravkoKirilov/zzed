@@ -97,7 +97,7 @@ mod zzed_thread_target;
 
 #[path = "zzed_coordination.rs"]
 mod zzed_coordination;
-pub(crate) use zzed_thread_target::route_selection_to_last_focused_tab;
+pub(crate) use zzed_thread_target::{current_thread_title, route_selection_to_last_focused_tab};
 
 const PANEL_WAIT_INTERVAL: Duration = Duration::from_millis(100);
 const PANEL_WAIT_ATTEMPTS: usize = 300;
@@ -116,6 +116,9 @@ pub(super) fn init(cx: &mut App) {
     });
     workspace::register_serializable_item::<ZzedThreadTab>(cx);
     cx.set_global(ZzedNewItemMenuExtension(Rc::new(extend_new_item_menu)));
+    cx.set_global(editor::ZzedCurrentThreadTitle(Rc::new(
+        current_thread_title,
+    )));
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
             workspace

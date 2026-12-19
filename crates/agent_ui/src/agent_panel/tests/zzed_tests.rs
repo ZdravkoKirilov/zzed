@@ -178,3 +178,52 @@ async fn test_zzed_continue_in_new_chat_dialog(cx: &mut TestAppContext) {
         assert_eq!(*view.agent_key(), chosen_agent);
     });
 }
+
+#[gpui::test]
+async fn test_zzed_current_thread_title_follows_the_last_focused_thread(cx: &mut TestAppContext) {
+    let (panel, mut cx) = setup_panel(cx).await;
+    cx.update(|_, cx| zzed_thread_tab::init(cx));
+    let workspace = panel
+        .read_with(&cx, |panel, _| panel.workspace.upgrade())
+        .expect("workspace");
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.add_panel(panel.clone(), window, cx);
+    });
+    let current_title = |cx: &VisualTestContext| {
+        cx.read(|cx| zzed_thread_tab::current_thread_title(&workspace, cx))
+    };
+    let set_panel_title = |title: &'static str, cx: &mut VisualTestContext| {
+        let thread = panel.read_with(cx, |panel, cx| {
+            let view = panel.active_conversation_view().expect("conversation view");
+            let thread_view = view.read(cx).active_thread().expect("loaded thread");
+            thread_view.read(cx).thread.clone()
+        });
+        thread
+            .update(cx, |thread, cx| thread.set_title(title.into(), cx))
+            .detach();
+        cx.run_until_parked();
+    };
+
+    open_thread_with_custom_connection(&panel, StubAgentConnection::new(), &mut cx);
+    assert_eq!(current_title(&cx), None, "an untitled thread has no name");
+
+    set_panel_title("# Fix the\n`parser`", &mut cx);
+    assert_eq!(current_title(&cx).as_deref(), Some("Fix the parser"));
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        zzed_thread_tab::open_active_panel_thread_in_tab(workspace, window, cx);
+    });
+    cx.run_until_parked();
+    open_thread_with_custom_connection(&panel, StubAgentConnection::new(), &mut cx);
+    set_panel_title("Panel thread", &mut cx);
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let tab = workspace.active_item(cx).expect("thread tab");
+        workspace.activate_item(tab.as_ref(), true, true, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(current_title(&cx).as_deref(), Some("Fix the parser"));
+
+    cx.update(|_, cx| zzed_thread_tab::note_panel_thread_focused(cx));
+    assert_eq!(current_title(&cx).as_deref(), Some("Panel thread"));
+}

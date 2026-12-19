@@ -15,11 +15,14 @@ use ui::{HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
 use workspace::Workspace;
 use zed_actions::agent::AddSelectionToThreadPicker;
 
-use super::{FocusedThread, LastFocusedThread, ZzedThreadTab, ZzedThreadTabRegistry, agent_icon};
-use crate::ConversationView;
+use super::{
+    FocusedThread, LastFocusedThread, ZzedThreadTab, ZzedThreadTabRegistry, agent_icon,
+    plain_tab_title,
+};
 use crate::agent_panel::AgentPanel;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
 use crate::thread_metadata_store::ThreadMetadataStore;
+use crate::{ConversationView, DEFAULT_THREAD_TITLE};
 
 /// Sends `selection` to the last-focused thread tab of `workspace`. Returns
 /// the selection back when the panel should take it instead: the last-focused
@@ -38,6 +41,29 @@ pub(crate) fn route_selection_to_last_focused_tab(
     panel.update(cx, |panel, _| panel.last_context_source = Some(source));
     send_to_tab(workspace, &tab, selection, window, cx);
     None
+}
+
+/// The title of the thread `AddSelectionToThread` would use, on one line and
+/// without Markdown markup. `None` when no thread is open there, or it has no
+/// title of its own yet.
+pub(crate) fn current_thread_title(
+    workspace: &Entity<Workspace>,
+    cx: &App,
+) -> Option<SharedString> {
+    let workspace = workspace.read(cx);
+    let conversation_view = match last_focused_tab(workspace, cx) {
+        Some(tab) => tab.read(cx).conversation_view.clone(),
+        None => workspace
+            .panel::<AgentPanel>(cx)?
+            .read(cx)
+            .active_conversation_view()?
+            .clone(),
+    };
+    // Until the thread has loaded, its title is a status such as "Loading…".
+    conversation_view.read(cx).active_thread()?;
+    let title = plain_tab_title(&thread_title(&conversation_view, cx));
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!title.is_empty() && title != DEFAULT_THREAD_TITLE).then(|| title.into())
 }
 
 fn last_focused_tab(workspace: &Workspace, cx: &App) -> Option<Entity<ZzedThreadTab>> {

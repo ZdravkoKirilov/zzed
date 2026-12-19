@@ -203,6 +203,7 @@ use lsp::{
 };
 use markdown::Markdown;
 use mouse_context_menu::MouseContextMenu;
+pub use mouse_context_menu::zzed_agent_thread_entry::ZzedCurrentThreadTitle; // Zzed
 use movement::TextLayoutDetails;
 use multi_buffer::{
     ExcerptBoundaryInfo, ExpandExcerptDirection, MultiBufferDiffHunk, MultiBufferPoint,

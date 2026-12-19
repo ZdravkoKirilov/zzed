@@ -1,21 +1,53 @@
-//! Zzed: the "Add to Agent Thread" entry. Choosing it sends the selection to
-//! the current thread, as upstream does; the button at its end opens the picker
-//! that sends it to another open thread.
+//! Zzed: the "Add to Agent Thread" entry, labeled with the current thread's
+//! title. Choosing it sends the selection to that thread, as upstream does; the
+//! button at its end opens the picker that sends it to another open thread.
+
+use std::rc::Rc;
 
 use super::AddSelectionToThread;
-use gpui::FocusHandle;
+use crate::Editor;
+use gpui::{App, Entity, FocusHandle, Global, SharedString};
 use ui::{ContextMenu, IconName};
+use util::truncate_and_trailoff;
+use workspace::Workspace;
 use zed_actions::agent::AddSelectionToThreadPicker;
 
-const LABEL: &str = "Add to Agent Thread";
+/// Keeps a long title from widening the whole menu.
+const MAX_TITLE_CHARS: usize = 25;
 
-pub(super) fn add(menu: ContextMenu, editor_focus: Option<&FocusHandle>) -> ContextMenu {
+/// Returns the title of the thread `AddSelectionToThread` would use, or `None`
+/// when there's no such thread or it has no title yet. Set by `agent_ui`, which
+/// this crate can't depend on.
+pub struct ZzedCurrentThreadTitle(pub Rc<dyn Fn(&Entity<Workspace>, &App) -> Option<SharedString>>);
+
+impl Global for ZzedCurrentThreadTitle {}
+
+pub(super) fn label(editor: &Editor, cx: &App) -> SharedString {
+    let title = cx
+        .try_global::<ZzedCurrentThreadTitle>()
+        .zip(editor.workspace())
+        .and_then(|(current_title, workspace)| (current_title.0)(&workspace, cx));
+    match title {
+        Some(title) => format!(
+            "Add to “{}”",
+            truncate_and_trailoff(&title, MAX_TITLE_CHARS)
+        )
+        .into(),
+        None => "Add to Agent Thread".into(),
+    }
+}
+
+pub(super) fn add(
+    menu: ContextMenu,
+    label: SharedString,
+    editor_focus: Option<&FocusHandle>,
+) -> ContextMenu {
     let Some(editor_focus) = editor_focus.cloned() else {
-        return menu.action(LABEL, Box::new(AddSelectionToThread));
+        return menu.action(label, Box::new(AddSelectionToThread));
     };
     menu.end_slot_action(Box::new(AddSelectionToThreadPicker))
         .entry_with_end_slot(
-            LABEL,
+            label,
             Some(Box::new(AddSelectionToThread)),
             {
                 let editor_focus = editor_focus.clone();
@@ -41,11 +73,16 @@ pub(super) fn add(menu: ContextMenu, editor_focus: Option<&FocusHandle>) -> Cont
 mod tests {
     use super::*;
     use crate::{
-        DisplayPoint, display_map::DisplayRow, editor_tests::init_test,
-        mouse_context_menu::deploy_context_menu, test::editor_test_context::EditorTestContext,
+        DisplayPoint,
+        display_map::DisplayRow,
+        editor_tests::init_test,
+        mouse_context_menu::deploy_context_menu,
+        test::{
+            editor_lsp_test_context::EditorLspTestContext, editor_test_context::EditorTestContext,
+        },
     };
     use gpui::{Modifiers, TestAppContext, point, px};
-    use std::{cell::RefCell, rc::Rc};
+    use std::cell::RefCell;
 
     async fn open_menu(
         cx: &mut TestAppContext,
@@ -110,5 +147,28 @@ mod tests {
             assert!(editor.mouse_context_menu.is_none());
             assert!(editor.focus_handle.is_focused(window));
         });
+    }
+
+    #[gpui::test]
+    async fn test_label_names_the_current_thread(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        // This context's editor belongs to a workspace.
+        let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
+
+        for (title, expected) in [
+            (None, "Add to Agent Thread"),
+            (Some("Fix login bug"), "Add to “Fix login bug”"),
+            (
+                Some("Investigate the flaky checkout tests on CI"),
+                "Add to “Investigate the flaky che…”",
+            ),
+        ] {
+            cx.update(|_, cx| {
+                cx.set_global(ZzedCurrentThreadTitle(Rc::new(move |_, _| {
+                    title.map(SharedString::from)
+                })))
+            });
+            cx.update_editor(|editor, _, cx| assert_eq!(label(editor, cx), expected));
+        }
     }
 }

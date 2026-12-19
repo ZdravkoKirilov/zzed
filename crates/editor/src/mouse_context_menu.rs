@@ -1,4 +1,4 @@
-mod zzed_agent_thread_entry; // Zzed
+pub(crate) mod zzed_agent_thread_entry; // Zzed
 
 use crate::{
     Copy, CopyAndTrim, CopyPermalinkToLine, Cut, DisplayPoint, DisplaySnapshot, Editor,
@@ -245,6 +245,7 @@ pub fn deploy_context_menu(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
             });
 
+        let agent_thread_label = zzed_agent_thread_entry::label(editor, cx); // Zzed
         ui::ContextMenu::build(window, cx, |menu, _window, _cx| {
             let builder = menu
                 .on_blur_subscription(Subscription::new(|| {}))
@@ -295,7 +296,7 @@ pub fn deploy_context_menu(
                 )
                 .when(!disable_ai && has_selections, |this| {
                     // Zzed: one entry that can also pick another open thread.
-                    zzed_agent_thread_entry::add(this, focus.as_ref())
+                    zzed_agent_thread_entry::add(this, agent_thread_label, focus.as_ref())
                 })
                 .separator()
                 .action("Cut", Box::new(Cut))
