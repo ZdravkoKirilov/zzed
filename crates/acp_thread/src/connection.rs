@@ -267,6 +267,9 @@ pub trait AgentConnection {
 
     fn refresh_auth_status(&self, _cx: &App) {}
 
+    /// Zzed: asks the agent for its account quota, see `zzed_quota`.
+    fn zzed_refresh_quota(&self, _cx: &App) {}
+
     fn terminal_auth_task(
         &self,
         _method: &acp_v2::AuthMethodId,

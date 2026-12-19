@@ -1,3 +1,4 @@
+use super::zzed_quota::{self, update_v1 as zzed_handle_quota_update}; // Zzed
 use super::auth_status::{
     ConnectionAuthStatus, from_v1 as auth_status_from_v1, update_v1 as handle_auth_status_update,
 };
@@ -509,6 +510,11 @@ fn client_builder(
             on_notification!(handle_auth_status_update),
             agent_client_protocol::on_receive_notification!(),
         )
+        // Zzed: account quota.
+        .on_receive_notification(
+            on_notification!(zzed_handle_quota_update),
+            agent_client_protocol::on_receive_notification!(),
+        )
         .on_receive_notification(
             on_notification!(handle_session_notification),
             agent_client_protocol::on_receive_notification!(),
@@ -789,6 +795,7 @@ impl AcpConnection {
             _child: Some(child),
         };
         cx.update(|cx| result.refresh_auth_status(cx));
+        cx.update(|cx| result.zzed_refresh_quota(cx)); // Zzed
         Ok(result)
     }
 
@@ -1791,6 +1798,18 @@ impl AgentConnection for AcpConnection {
                 },
                 cx,
             );
+        }
+    }
+
+    // Zzed
+    fn zzed_refresh_quota(&self, cx: &App) {
+        if self.agent_capabilities.quota.is_some() {
+            let request = self
+                .connection
+                .send_request(acp::QuotaStatusRequest::new())
+                .block_task();
+            let response = async move { zzed_quota::pools_from_v1(request.await?.pools) };
+            zzed_quota::refresh(&self.id, response, cx);
         }
     }
 

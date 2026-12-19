@@ -30,6 +30,7 @@ pub mod thread_worktree_archive;
 pub mod threads_archive_view;
 mod ui;
 mod unicode_confusables;
+pub mod zzed_quota;
 mod zzed_quote;
 pub mod zzed_thread_reference;
 

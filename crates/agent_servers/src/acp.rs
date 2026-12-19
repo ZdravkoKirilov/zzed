@@ -6,6 +6,7 @@ mod terminal_updates;
 mod transport;
 mod v1;
 mod v2;
+mod zzed_quota;
 
 use debug_log::AcpDebugLog;
 pub use debug_log::{AcpDebugMessage, AcpDebugMessageContent, AcpDebugMessageDirection};
@@ -718,6 +719,17 @@ fn with_v2_client_ingress<Handler: HandleDispatchFrom<Agent>>(
                 let dispatch_sender = dispatch_sender.clone();
                 async move |update: acp_v2::AuthStatusUpdateNotification, _connection| {
                     enqueue_notification(&dispatch_sender, update, auth_status::update_v2);
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        // Zzed: account quota.
+        .on_receive_notification(
+            {
+                let dispatch_sender = dispatch_sender.clone();
+                async move |update: acp_v2::QuotaStatusUpdateNotification, _connection| {
+                    enqueue_notification(&dispatch_sender, update, zzed_quota::update_v2);
                     Ok(())
                 }
             },

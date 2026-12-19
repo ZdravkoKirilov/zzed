@@ -14,6 +14,7 @@ pub mod subagents;
 mod zzed_external_edits;
 mod zzed_shell_edits;
 mod zzed_fork;
+pub mod zzed_quota;
 mod zzed_session_titles;
 mod zzed_transcript;
 pub use zzed_transcript::{ZZED_MAX_TRANSCRIPT_BYTES, ZzedForkHandover, zzed_live_thread};
@@ -4224,6 +4225,7 @@ impl AcpThread {
     ) -> Self {
         // Zzed: lets thread references find this thread while it's open.
         zzed_transcript::register_live_thread(&session_id, cx);
+        connection.zzed_refresh_quota(cx); // Zzed
         let prompt_capabilities = prompt_capabilities_rx.borrow().clone();
         let task = cx.spawn::<_, anyhow::Result<()>>(async move |this, cx| {
             loop {
@@ -6493,6 +6495,7 @@ impl AcpThread {
         let previous_title = self.session_info.title.clone();
         let had_provisional = update.has_title() && self.provisional_title.take().is_some();
         let changed = self.session_info.apply_update(update);
+        zzed_quota::record_muse_usage(&self.connection.agent_id(), self.session_info.meta.as_ref(), cx); // Zzed
         if self.session_info.title != previous_title || had_provisional {
             cx.emit(AcpThreadEvent::TitleUpdated);
         }
@@ -6593,6 +6596,7 @@ impl AcpThread {
                 meta: cost.meta,
             })
             .update_to(&mut self.cost);
+        zzed_quota::record_muse_usage(&self.connection.agent_id(), self.usage_meta.as_ref(), cx); // Zzed
         cx.emit(AcpThreadEvent::TokenUsageUpdated(
             OutputTokensUpdate::Unchanged,
         ));

@@ -45,6 +45,18 @@ pub(crate) fn register_connection_store(
     stores.0.insert(project.entity_id(), store.downgrade());
 }
 
+/// Asks every connected agent for its quota, see `zzed_quota`.
+pub(crate) fn refresh_quota(cx: &App) {
+    let Some(stores) = cx.try_global::<ConnectionStores>() else {
+        return;
+    };
+    for store in stores.0.values().filter_map(|store| store.upgrade()) {
+        for active in store.read(cx).active_acp_connections(cx) {
+            active.connection.zzed_refresh_quota(cx);
+        }
+    }
+}
+
 /// What "Copy Thread Reference" puts on the clipboard: a `[@title](uri)`
 /// mention link, which the message editor turns into a chip when pasted.
 pub fn thread_reference_markdown(session_id: acp::SessionId, title: SharedString) -> String {

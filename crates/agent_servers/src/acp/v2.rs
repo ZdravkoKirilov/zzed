@@ -473,6 +473,7 @@ impl AcpV2Connection {
             runtime,
         };
         cx.update(|cx| result.refresh_auth_status(cx));
+        cx.update(|cx| result.zzed_refresh_quota(cx)); // Zzed
         Ok(result)
     }
 
@@ -1821,6 +1822,18 @@ impl AgentConnection for AcpV2Connection {
                 .send_request(acp::AuthStatusRequest::new())
                 .block_task();
             status.query(async move { request.await.ok() }, cx);
+        }
+    }
+
+    // Zzed
+    fn zzed_refresh_quota(&self, cx: &App) {
+        if self.initialize_response.capabilities.quota.is_some() {
+            let request = self
+                .connection
+                .send_request(acp::QuotaStatusRequest::new())
+                .block_task();
+            let response = async move { Ok(request.await?.pools) };
+            super::zzed_quota::refresh(&self.id, response, cx);
         }
     }
 
