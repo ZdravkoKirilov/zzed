@@ -7,7 +7,7 @@
 //! one part of a change.
 
 use super::*;
-use crate::zzed_github_viewed::{self, GitHubRepo, LinkedPullRequest};
+use crate::zzed_github_viewed::{self, GitHubCli, GitHubRepo, LinkedPullRequest};
 use anyhow::Context as _;
 use buffer_diff::BufferDiffSnapshot;
 use editor::Addon;
@@ -407,6 +407,7 @@ impl DiffMultibuffer {
             .detach_and_log_err(cx);
         }
 
+        let github = self.zzed_github_cli(cx);
         if let GitHubLink::Linked(pull_request) = &mut self.zzed_review.github
             && let Some(viewed_on_github) = pull_request.viewed.get_mut(&path_string)
         {
@@ -415,6 +416,7 @@ impl DiffMultibuffer {
             self.zzed_review.github_error = None;
             cx.spawn(async move |this, cx| {
                 let result = zzed_github_viewed::set_file_viewed(
+                    &github,
                     pull_request_id,
                     path_string.clone(),
                     viewed,
@@ -457,6 +459,16 @@ impl DiffMultibuffer {
         cx.notify();
     }
 
+    fn zzed_github_cli(&self, cx: &App) -> GitHubCli {
+        self.editor
+            .read(cx)
+            .rhs_editor()
+            .read(cx)
+            .project()
+            .map(|project| GitHubCli::for_project(project.read(cx), cx))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn zzed_refresh_github(&mut self, cx: &mut Context<Self>) {
         let is_branch_diff = self.diff_base(cx).is_merge_base();
         let (Some(branch), false) = (
@@ -471,12 +483,13 @@ impl DiffMultibuffer {
             return;
         }
         let repos = self.zzed_review.github_repos.clone();
+        let github = self.zzed_github_cli(cx);
         if !matches!(self.zzed_review.github, GitHubLink::Linked(_)) {
             self.zzed_review.github = GitHubLink::Loading;
         }
         self.zzed_review.github_fetched_at = Some(Instant::now());
         self.zzed_review.github_task = Some(cx.spawn(async move |this, cx| {
-            let result = zzed_github_viewed::find_pull_request(repos, branch).await;
+            let result = zzed_github_viewed::find_pull_request(&github, repos, branch).await;
             this.update(cx, |this, cx| {
                 this.zzed_review.github_task = None;
                 this.zzed_review.github = match result {

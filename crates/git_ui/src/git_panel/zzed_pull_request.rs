@@ -1,10 +1,10 @@
 //! Zzed: the current branch's GitHub pull request in the git panel's footer,
 //! with its CI checks and merge actions. Like the diff review's "Viewed" sync,
-//! it talks to GitHub through the `gh` CLI on this machine, so it works the
-//! same for SSH projects: only the remote URLs and branch come over the wire.
+//! it talks to GitHub through the `gh` CLI, on this machine or else on the
+//! SSH or WSL host of the project (see `GitHubCli`).
 
 use super::*;
-use crate::zzed_github_viewed::{self, GitHubRepo};
+use crate::zzed_github_viewed::{self, GitHubCli, GitHubRepo};
 use anyhow::{Result, anyhow};
 use gpui::Stateful;
 use serde_json::Value;
@@ -286,6 +286,7 @@ impl GitPanel {
     }
 
     pub(super) fn zzed_fetch_pull_request(&mut self, cx: &mut Context<Self>) {
+        let github = GitHubCli::for_project(self.project.read(cx), cx);
         let state = &mut self.zzed_pull_request;
         state.poll_task = None;
         let Some(key) = state.key.clone() else {
@@ -298,7 +299,7 @@ impl GitPanel {
             state.status = LookupStatus::Loading;
         }
         state.fetch_task = Some(cx.spawn(async move |this, cx| {
-            let result = find_pull_request(&key).await;
+            let result = find_pull_request(&github, &key).await;
             this.update(cx, |this, cx| {
                 let state = &mut this.zzed_pull_request;
                 if state.key.as_ref() != Some(&key) {
@@ -403,6 +404,7 @@ impl GitPanel {
             )
         });
 
+        let github = GitHubCli::for_project(self.project.read(cx), cx);
         self.zzed_pull_request.action_task = Some(cx.spawn(async move |this, cx| {
             if let Some(prompt) = prompt
                 && prompt.await.ok() != Some(0)
@@ -415,7 +417,7 @@ impl GitPanel {
             }) else {
                 return;
             };
-            let result = run_action(&pull_request, action).await;
+            let result = run_action(&github, &pull_request, action).await;
             this.update(cx, |this, cx| {
                 this.zzed_pull_request.pending_action = None;
                 this.zzed_pull_request.action_task = None;
@@ -480,19 +482,23 @@ impl GitPanel {
             }
             LookupStatus::Failed(error) => {
                 let error = error.clone();
+                let (icon, color, label) = match setup_hint(&error) {
+                    Some(hint) => (IconName::PullRequest, Color::Disabled, hint),
+                    None => (
+                        IconName::Warning,
+                        Color::Warning,
+                        "Couldn't check GitHub for a pull request",
+                    ),
+                };
                 Some(
                     row.child(
                         h_flex()
                             .id("zzed-pull-request-error")
                             .min_w_0()
                             .gap_1()
+                            .child(Icon::new(icon).size(IconSize::Small).color(color))
                             .child(
-                                Icon::new(IconName::Warning)
-                                    .size(IconSize::Small)
-                                    .color(Color::Warning),
-                            )
-                            .child(
-                                Label::new("Couldn't load the pull request")
+                                Label::new(label)
                                     .size(LabelSize::Small)
                                     .color(Color::Muted)
                                     .truncate(),
@@ -1018,7 +1024,19 @@ impl workspace::StatusItemView for ZzedPullRequestStatusItem {
     }
 }
 
-async fn find_pull_request(key: &LookupKey) -> Result<LookupStatus> {
+/// What to set up when the lookup failed because `gh` isn't ready on this
+/// machine, which says nothing about the branch and so isn't a warning.
+fn setup_hint(error: &str) -> Option<&'static str> {
+    if error.contains("Install the GitHub CLI") {
+        Some("Install GitHub CLI to see pull requests")
+    } else if error.contains("gh auth login") {
+        Some("Sign in to GitHub CLI to see pull requests")
+    } else {
+        None
+    }
+}
+
+async fn find_pull_request(github: &GitHubCli, key: &LookupKey) -> Result<LookupStatus> {
     const FIND: &str = "query($owner: String!, $name: String!, $branch: String!) {
         repository(owner: $owner, name: $name) {
             defaultBranchRef { name }
@@ -1044,15 +1062,16 @@ async fn find_pull_request(key: &LookupKey) -> Result<LookupStatus> {
     }";
     let mut default_branch = None;
     for repo in &key.repos {
-        let response = zzed_github_viewed::graphql(
-            FIND,
-            &[
-                ("owner", repo.owner.clone()),
-                ("name", repo.name.clone()),
-                ("branch", key.branch.clone()),
-            ],
-        )
-        .await?;
+        let response = github
+            .graphql(
+                FIND,
+                &[
+                    ("owner", repo.owner.clone()),
+                    ("name", repo.name.clone()),
+                    ("branch", key.branch.clone()),
+                ],
+            )
+            .await?;
         let repository = response
             .pointer("/data/repository")
             .filter(|repository| !repository.is_null())
@@ -1183,60 +1202,69 @@ fn parse_check(node: &Value) -> Option<Check> {
     })
 }
 
-async fn run_action(pull_request: &PullRequest, action: PullRequestAction) -> Result<()> {
+async fn run_action(
+    github: &GitHubCli,
+    pull_request: &PullRequest,
+    action: PullRequestAction,
+) -> Result<()> {
     let id = ("id", pull_request.id.clone());
     let head = ("head", pull_request.head_oid.clone());
     // `expectedHeadOid` makes GitHub refuse if someone pushed after we looked,
     // so the merge is always of the commits the panel showed.
     match action {
         PullRequestAction::Merge(method) => {
-            zzed_github_viewed::graphql(
-                "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) {
+            github
+                .graphql(
+                    "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) {
                     mergePullRequest(input: {pullRequestId: $id, mergeMethod: $method,
                                              expectedHeadOid: $head}) { clientMutationId }
                 }",
-                &[id, head, ("method", method.api_name().to_string())],
-            )
-            .await?;
+                    &[id, head, ("method", method.api_name().to_string())],
+                )
+                .await?;
         }
         PullRequestAction::EnableAutoMerge(method) => {
-            zzed_github_viewed::graphql(
-                "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) {
+            github
+                .graphql(
+                    "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) {
                     enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method,
                                                        expectedHeadOid: $head}) { clientMutationId }
                 }",
-                &[id, head, ("method", method.api_name().to_string())],
-            )
-            .await?;
+                    &[id, head, ("method", method.api_name().to_string())],
+                )
+                .await?;
         }
         PullRequestAction::DisableAutoMerge => {
-            zzed_github_viewed::graphql(
-                "mutation($id: ID!) {
+            github
+                .graphql(
+                    "mutation($id: ID!) {
                     disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId }
                 }",
-                &[id],
-            )
-            .await?;
+                    &[id],
+                )
+                .await?;
         }
         PullRequestAction::MarkReadyForReview => {
-            zzed_github_viewed::graphql(
-                "mutation($id: ID!) {
+            github
+                .graphql(
+                    "mutation($id: ID!) {
                     markPullRequestReadyForReview(input: {pullRequestId: $id}) { clientMutationId }
                 }",
-                &[id],
-            )
-            .await?;
+                    &[id],
+                )
+                .await?;
         }
         PullRequestAction::UpdateBranch => {
-            zzed_github_viewed::graphql(
-                "mutation($id: ID!, $head: GitObjectID!) {
+            github
+                .graphql(
+                    "mutation($id: ID!, $head: GitObjectID!) {
                     updatePullRequestBranch(input: {pullRequestId: $id, expectedHeadOid: $head}) {
                         clientMutationId
                     }
                 }",
-                &[id, head],
-            )
-            .await?;
+                    &[id, head],
+                )
+                .await?;
         }
     }
     Ok(())
@@ -1318,6 +1346,16 @@ mod tests {
             .ok_or_else(|| anyhow!("no pull request"))?;
         assert_eq!(pull_request.state, PullRequestState::Merged);
         Ok(())
+    }
+
+    #[test]
+    fn tells_missing_setup_from_failures() {
+        let hint =
+            setup_hint("Install the GitHub CLI (gh) and run `gh auth login` to sync with the PR");
+        assert_eq!(hint, Some("Install GitHub CLI to see pull requests"));
+        let hint = setup_hint("gh: To get started with GitHub CLI, please run:  gh auth login");
+        assert_eq!(hint, Some("Sign in to GitHub CLI to see pull requests"));
+        assert_eq!(setup_hint("gh: error connecting to api.github.com"), None);
     }
 
     #[test]

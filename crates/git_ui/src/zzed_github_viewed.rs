@@ -1,12 +1,16 @@
 //! Zzed: GitHub's per-file "Viewed" state for the pull request of the branch
 //! under review, read and written through the GitHub CLI (`gh`), which holds
-//! the user's GitHub sign-in. It runs on this machine even for SSH projects:
-//! the repository's remote URLs and branch come over the wire, and the
-//! sign-in lives here.
+//! the user's GitHub sign-in. It runs on this machine first, also for SSH and
+//! WSL projects, and on the project's machine when it isn't set up here.
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use collections::HashMap;
-use serde_json::Value;
+use futures::AsyncWriteExt as _;
+use gpui::App;
+use project::Project;
+use remote::{CommandTemplate, Interactive};
+use serde_json::{Value, json};
+use util::{ResultExt as _, command::Stdio};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GitHubRepo {
@@ -83,6 +87,7 @@ pub(crate) fn github_repo_from_url(url: &str) -> Option<GitHubRepo> {
 /// Finds the open pull request whose head is `branch` in the first of `repos`
 /// that has one (origin, then upstream, for pull requests from forks).
 pub(crate) async fn find_pull_request(
+    github: &GitHubCli,
     repos: Vec<GitHubRepo>,
     branch: String,
 ) -> Result<Option<LinkedPullRequest>> {
@@ -95,15 +100,16 @@ pub(crate) async fn find_pull_request(
         }
     }";
     for repo in repos {
-        let response = graphql(
-            FIND,
-            &[
-                ("owner", repo.owner.clone()),
-                ("name", repo.name.clone()),
-                ("branch", branch.clone()),
-            ],
-        )
-        .await?;
+        let response = github
+            .graphql(
+                FIND,
+                &[
+                    ("owner", repo.owner.clone()),
+                    ("name", repo.name.clone()),
+                    ("branch", branch.clone()),
+                ],
+            )
+            .await?;
         let Some(node) = response
             .pointer("/data/repository/pullRequests/nodes/0")
             .filter(|node| !node.is_null())
@@ -116,7 +122,7 @@ pub(crate) async fn find_pull_request(
             .to_string();
         let number = node["number"].as_u64().unwrap_or_default();
         let url = node["url"].as_str().unwrap_or_default().to_string();
-        let viewed = viewed_files(&id).await?;
+        let viewed = viewed_files(github, &id).await?;
         return Ok(Some(LinkedPullRequest {
             id,
             number,
@@ -127,7 +133,7 @@ pub(crate) async fn find_pull_request(
     Ok(None)
 }
 
-async fn viewed_files(pull_request_id: &str) -> Result<HashMap<String, bool>> {
+async fn viewed_files(github: &GitHubCli, pull_request_id: &str) -> Result<HashMap<String, bool>> {
     const FILES: &str = "query($id: ID!, $cursor: String) {
         node(id: $id) {
             ... on PullRequest {
@@ -145,7 +151,7 @@ async fn viewed_files(pull_request_id: &str) -> Result<HashMap<String, bool>> {
         if let Some(cursor) = cursor.take() {
             variables.push(("cursor", cursor));
         }
-        let response = graphql(FILES, &variables).await?;
+        let response = github.graphql(FILES, &variables).await?;
         let files = response
             .pointer("/data/node/files")
             .context("GitHub returned no files for the pull request")?;
@@ -170,6 +176,7 @@ async fn viewed_files(pull_request_id: &str) -> Result<HashMap<String, bool>> {
 }
 
 pub(crate) async fn set_file_viewed(
+    github: &GitHubCli,
     pull_request_id: String,
     path: String,
     viewed: bool,
@@ -183,30 +190,132 @@ pub(crate) async fn set_file_viewed(
             unmarkFileAsViewed(input: {pullRequestId: $id, path: $path}) { clientMutationId }
         }"
     };
-    graphql(mutation, &[("id", pull_request_id), ("path", path)]).await?;
+    github
+        .graphql(mutation, &[("id", pull_request_id), ("path", path)])
+        .await?;
     Ok(())
 }
 
-pub(crate) async fn graphql(query: &str, variables: &[(&str, String)]) -> Result<Value> {
-    let mut command = util::command::new_command("gh");
-    command.args(["api", "graphql", "-f"]);
-    command.arg(format!("query={query}"));
-    for (name, value) in variables {
-        command.arg("-f").arg(format!("{name}={value}"));
+/// Runs `gh` on this machine, or where an SSH or WSL project lives when it
+/// isn't set up here. On Windows with WSL, `gh` is usually signed in only
+/// inside WSL, where the user's terminal runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GitHubCli {
+    project_host: Option<CommandTemplate>,
+}
+
+impl GitHubCli {
+    pub(crate) fn for_project(project: &Project, cx: &App) -> Self {
+        let project_host = project.remote_client().and_then(|remote_client| {
+            let remote_client = remote_client.read(cx);
+            let (program, args) = if remote_client.path_style().is_posix() {
+                // A login shell, so `gh` is found where the user's profile puts it.
+                let shell = remote_client.shell().unwrap_or_else(|| "sh".to_string());
+                let script = format!("gh {}", GH_ARGS.join(" "));
+                (shell, vec!["-l".to_string(), "-c".to_string(), script])
+            } else {
+                ("gh".to_string(), GH_ARGS.map(str::to_string).to_vec())
+            };
+            remote_client
+                .build_command(
+                    Some(program),
+                    &args,
+                    &HashMap::default(),
+                    None,
+                    None,
+                    Interactive::No,
+                )
+                .log_err()
+        });
+        Self { project_host }
     }
-    let output = command.output().await.map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            anyhow!("Install the GitHub CLI (gh) and run `gh auth login` to sync with the PR")
-        } else {
-            anyhow!("Couldn't run gh: {error}")
-        }
-    })?;
+
+    pub(crate) async fn graphql(&self, query: &str, variables: &[(&str, String)]) -> Result<Value> {
+        let variables = variables
+            .iter()
+            .map(|(name, value)| (name.to_string(), Value::from(value.as_str())))
+            .collect::<serde_json::Map<_, _>>();
+        let body = serde_json::to_vec(&json!({ "query": query, "variables": variables }))?;
+
+        let mut command = util::command::new_command("gh");
+        command.args(GH_ARGS);
+        let local_error = match run_gh(command, &body).await {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        let Some(project_host) = self
+            .project_host
+            .as_ref()
+            .filter(|_| should_try_project_host(&local_error.to_string()))
+        else {
+            return Err(local_error);
+        };
+        let mut command = util::command::new_command(&project_host.program);
+        command.args(&project_host.args).envs(&project_host.env);
+        run_gh(command, &body).await.map_err(|error| {
+            if error.to_string() == GH_MISSING {
+                local_error
+            } else {
+                error
+            }
+        })
+    }
+}
+
+/// The request goes through stdin: a query on the command line would have to
+/// survive the quoting of `wsl.exe`, which lets a shell expand its `$variables`.
+const GH_ARGS: [&str; 4] = ["api", "graphql", "--input", "-"];
+
+const GH_MISSING: &str = "Install the GitHub CLI (gh) and run `gh auth login` to sync with the PR";
+
+/// Whether `gh` on this machine couldn't have done anything: it's missing,
+/// signed out, or signed in to an account that can't see the repository.
+/// Other failures aren't retried, so a merge is never sent twice.
+fn should_try_project_host(local_error: &str) -> bool {
+    local_error == GH_MISSING
+        || local_error.contains("gh auth login")
+        || local_error.contains("Could not resolve to a Repository")
+}
+
+async fn run_gh(mut command: util::command::Command, body: &[u8]) -> Result<Value> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                anyhow!(GH_MISSING)
+            } else {
+                anyhow!("Couldn't run gh: {error}")
+            }
+        })?;
+    let mut stdin = child.stdin.take().context("gh has no stdin")?;
+    // A `gh` that quits early closes the pipe; its own error says more than that.
+    let written = stdin.write_all(body).await;
+    drop(stdin);
+    let output = child.output().await.context("Couldn't run gh")?;
     if !output.status.success() {
+        // The shell's "command not found" when running on the project's host.
+        if output.status.code() == Some(127) {
+            bail!(GH_MISSING);
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("gh: {}", stderr.trim());
     }
-    let response: Value =
-        serde_json::from_slice(&output.stdout).context("gh returned invalid JSON")?;
+    written.context("Couldn't send the request to gh")?;
+    parse_response(&output.stdout)
+}
+
+fn parse_response(stdout: &[u8]) -> Result<Value> {
+    // A login shell's profile may print something before `gh` does.
+    let stdout = String::from_utf8_lossy(stdout);
+    let json = stdout
+        .find("{\"")
+        .and_then(|start| stdout.get(start..))
+        .unwrap_or(&stdout);
+    let response: Value = serde_json::from_str(json).context("gh returned invalid JSON")?;
     if let Some(error) = response
         .pointer("/errors/0/message")
         .and_then(Value::as_str)
@@ -219,6 +328,31 @@ pub(crate) async fn graphql(query: &str, variables: &[(&str, String)]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tries_project_host_only_when_gh_is_not_usable_here() {
+        assert!(should_try_project_host(GH_MISSING));
+        assert!(should_try_project_host(
+            "gh: To get started with GitHub CLI, please run:  gh auth login"
+        ));
+        assert!(should_try_project_host(
+            "gh: Could not resolve to a Repository with the name 'o/r'."
+        ));
+        assert!(!should_try_project_host(
+            "gh: error connecting to api.github.com"
+        ));
+        assert!(!should_try_project_host(
+            "gh: Pull request is not mergeable"
+        ));
+    }
+
+    #[test]
+    fn parses_response_after_shell_profile_output() -> Result<()> {
+        let response = parse_response(b"Welcome {name}!\n{\"data\":{\"ok\":true}}")?;
+        assert_eq!(response["data"]["ok"], true);
+        assert!(parse_response(b"{\"errors\":[{\"message\":\"no\"}]}").is_err());
+        Ok(())
+    }
 
     #[test]
     fn parses_github_remote_urls() {
