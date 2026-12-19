@@ -22,6 +22,7 @@ async fn test_zzed_fork_points_after_an_earlier_turn(cx: &mut TestAppContext) {
             acp_v2::CursorUpdate::new("after-first")
                 .capabilities(fork())
                 .anchor(after("first-reply")),
+            cx,
         );
         let first_turn_end = thread.entries().len() - 1;
 
@@ -36,6 +37,7 @@ async fn test_zzed_fork_points_after_an_earlier_turn(cx: &mut TestAppContext) {
             acp_v2::CursorUpdate::new("after-second")
                 .capabilities(fork())
                 .anchor(after("second-reply")),
+            cx,
         );
         let second_turn_end = thread.entries().len() - 1;
 

@@ -18,7 +18,7 @@ use super::AgentPanel;
 use super::zzed_thread_tab::zzed_continue_thread::{
     ContinueSource, agent_menu_entry, agents_for_menu, fork_into_agent,
 };
-use crate::{Agent, AgentThreadSource, ConversationView};
+use crate::{Agent, ConversationView};
 
 enum ForkPoint {
     Cursor(acp::CursorId),
@@ -130,43 +130,37 @@ pub(crate) fn render_fork_button(
 }
 
 pub(super) fn fork_thread_at(
-    thread: &Entity<AcpThread>,
+    source: &Entity<AcpThread>,
     entry_index: usize,
     agent: Agent,
     workspace: WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let thread = thread.read(cx);
+    let thread = source.read(cx);
     let Some(fork_point) = fork_point(thread, entry_index) else {
         return;
     };
     let connection = thread.connection().clone();
-    let session_id = thread.session_id().clone();
-    let project = thread.project().clone();
     let work_dirs = thread
         .work_dirs()
         .cloned()
-        .unwrap_or_else(|| project.read(cx).default_path_list(cx));
+        .unwrap_or_else(|| thread.project().read(cx).default_path_list(cx));
     let title = thread
         .title()
         .map(|title| SharedString::from(format!("{title} (fork)")));
     let fork = match fork_point {
         ForkPoint::Cursor(cursor_id) => {
-            connection.fork_session(session_id, Some(cursor_id), project, work_dirs.clone(), cx)
+            connection.fork_session(source, Some(cursor_id), work_dirs.clone(), cx)
         }
-        ForkPoint::AgentMessage(message_id) => connection.zzed_fork_session_through_message(
-            session_id,
-            message_id,
-            project,
-            work_dirs.clone(),
-            cx,
-        ),
+        ForkPoint::AgentMessage(message_id) => {
+            connection.zzed_fork_session_through_message(source, message_id, work_dirs.clone(), cx)
+        }
     };
     window
         .spawn(cx, async move |cx| {
-            let session_id = match fork.await {
-                Ok(session_id) => session_id,
+            let session = match fork.await {
+                Ok(session) => session,
                 Err(error) => {
                     return workspace.update(cx, |workspace, cx| workspace.show_error(error, cx));
                 }
@@ -180,16 +174,7 @@ pub(super) fn fork_thread_at(
                 return Ok(());
             };
             panel.update_in(cx, |panel, window, cx| {
-                panel.external_thread_by_session(
-                    agent,
-                    session_id,
-                    Some(work_dirs),
-                    title,
-                    true,
-                    AgentThreadSource::AgentPanel,
-                    window,
-                    cx,
-                );
+                panel.open_existing_session(agent, session, Some(work_dirs), title, window, cx);
             })
         })
         .detach_and_log_err(cx);

@@ -3,9 +3,7 @@ use super::*;
 #[gpui::test]
 async fn test_zzed_fork_from_an_earlier_turn_uses_its_cursor(cx: &mut TestAppContext) {
     let (panel, mut cx) = setup_panel(cx).await;
-    let connection = StubAgentConnection::new()
-        .with_supports_load_session(true)
-        .zzed_with_supports_fork_session(true);
+    let connection = StubAgentConnection::new().with_supports_load_session(true);
     open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
     let source_session_id = active_session_id(&panel, &cx);
     let reply = |message_id: &'static str, cursor_id: &'static str| {
