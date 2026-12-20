@@ -1,8 +1,11 @@
 //! Zzed: subscription quota in the status bar, with a panel for the details.
 //!
 //! Numbers come from `acp_thread::zzed_quota`, which agents fill. Droid doesn't
-//! report quota over ACP yet, so this file also reads Factory's limits.
+//! report quota over ACP yet, so this file also reads Factory's limits, and
+//! ChatGPT's limits through Codex's sign-in, for people who use their ChatGPT
+//! plan from Droid and rarely open Codex.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,10 +16,10 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use collections::HashMap;
 use db::kvp::KeyValueStore;
 use editor::Editor;
-use futures::AsyncReadExt as _;
+use futures::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, FutureExt as _};
 use gpui::{
-    Anchor, App, AppContext as _, AsyncApp, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, Global, Render, SharedString, Subscription, Task, Window,
+    Anchor, App, AppContext as _, AsyncApp, BackgroundExecutor, Context, DismissEvent, Entity,
+    EventEmitter, FocusHandle, Focusable, Global, Render, SharedString, Subscription, Task, Window,
 };
 use http_client::{
     AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request, StatusCode,
@@ -33,6 +36,9 @@ const FACTORY_LIMITS_URL: &str = "https://api.factory.ai/api/billing/limits";
 const FACTORY_CREDENTIALS_URL: &str = "https://api.factory.ai";
 const FACTORY_KEYS_PAGE: &str = "https://app.factory.ai/settings/api-keys";
 const DROID_AGENT: &str = "factory-droid";
+const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const CHATGPT_AGENT: &str = "chatgpt";
+const CODEX_TIMEOUT: Duration = Duration::from_secs(20);
 const WARNING_PERCENT: f64 = 80.;
 const CRITICAL_PERCENT: f64 = 95.;
 
@@ -40,7 +46,7 @@ const CRITICAL_PERCENT: f64 = 95.;
 /// numbers for one that has none.
 const SUBSCRIPTIONS: [(&str, &str); 4] = [
     ("Claude", "Open a Claude thread to see usage"),
-    ("ChatGPT", "Open a Codex thread to see usage"),
+    ("ChatGPT", "Sign in to Codex once to see usage"),
     ("Droid", "Add a Factory API key to see usage"),
     ("Muse Code", "Send a message in a Muse thread to see usage"),
 ];
@@ -48,7 +54,7 @@ const SUBSCRIPTIONS: [(&str, &str); 4] = [
 fn subscription_name(agent: &str) -> SharedString {
     match agent {
         "claude-acp" | "claude" => "Claude".into(),
-        "codex-acp" | "codex" => "ChatGPT".into(),
+        "codex-acp" | "codex" | CHATGPT_AGENT => "ChatGPT".into(),
         "factory-droid" | "droid" => "Droid".into(),
         "muse-acp" | "muse-code" | "muse" => "Muse Code".into(),
         other => other.to_string().into(),
@@ -69,6 +75,8 @@ struct QuotaTracker {
     http_client: Arc<dyn HttpClient>,
     factory: FactoryState,
     factory_task: Task<()>,
+    chatgpt_error: Option<SharedString>,
+    chatgpt_task: Task<()>,
     save_task: Task<()>,
     _poll: Task<()>,
     _subscription: Subscription,
@@ -120,6 +128,8 @@ impl QuotaTracker {
             http_client: cx.http_client(),
             factory: FactoryState::default(),
             factory_task: Task::ready(()),
+            chatgpt_error: None,
+            chatgpt_task: Task::ready(()),
             save_task: Task::ready(()),
             _poll: poll,
             _subscription: subscription,
@@ -132,6 +142,32 @@ impl QuotaTracker {
         }
         crate::zzed_thread_reference::refresh_quota(cx);
         self.refresh_factory(cx);
+        self.refresh_chatgpt(cx);
+    }
+
+    fn refresh_chatgpt(&mut self, cx: &mut Context<Self>) {
+        let http_client = self.http_client.clone();
+        let executor = cx.background_executor().clone();
+        self.chatgpt_task = cx.spawn(async move |this, cx| {
+            let result = read_chatgpt_quota(http_client, executor).await;
+            this.update(cx, |this, cx| {
+                this.chatgpt_error = match result {
+                    Ok(None) => None,
+                    Ok(Some(pools)) => {
+                        QuotaStore::global(cx).update(cx, |store, cx| {
+                            store.record_answer(&AgentId::new(CHATGPT_AGENT), pools, cx)
+                        });
+                        None
+                    }
+                    Err(error) => {
+                        log::warn!("Failed to read ChatGPT limits: {error:#}");
+                        Some(format!("{error}").into())
+                    }
+                };
+                cx.notify();
+            })
+            .log_err();
+        });
     }
 
     fn refresh_factory(&mut self, cx: &mut Context<Self>) {
@@ -315,6 +351,254 @@ fn factory_pools(body: &[u8], now: DateTime<Utc>) -> Result<Vec<acp::QuotaPool>>
         );
     }
     Ok(pools)
+}
+
+#[derive(Deserialize)]
+struct CodexAuth {
+    auth_mode: Option<String>,
+    tokens: Option<CodexTokens>,
+}
+
+#[derive(Deserialize)]
+struct CodexTokens {
+    access_token: String,
+    account_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WhamUsage {
+    rate_limit: Option<WhamRateLimit>,
+}
+
+#[derive(Deserialize)]
+struct WhamRateLimit {
+    primary_window: Option<WhamWindow>,
+    secondary_window: Option<WhamWindow>,
+}
+
+#[derive(Deserialize)]
+struct WhamWindow {
+    used_percent: f64,
+    limit_window_seconds: Option<i64>,
+    reset_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct CodexResponse {
+    result: Option<CodexRateLimitsResult>,
+    error: Option<CodexError>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexRateLimitsResult {
+    rate_limits: CodexRateLimits,
+}
+
+#[derive(Deserialize)]
+struct CodexRateLimits {
+    primary: Option<CodexWindow>,
+    secondary: Option<CodexWindow>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexWindow {
+    used_percent: f64,
+    window_duration_mins: Option<i64>,
+    resets_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct CodexError {
+    message: String,
+}
+
+fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths::home_dir().join(".codex"))
+}
+
+/// ChatGPT's limits for the account Codex is signed in to, or `None` when
+/// Codex isn't signed in with ChatGPT on this machine.
+async fn read_chatgpt_quota(
+    http_client: Arc<dyn HttpClient>,
+    executor: BackgroundExecutor,
+) -> Result<Option<Vec<acp::QuotaPool>>> {
+    let auth_path = codex_home().join("auth.json");
+    let auth = match executor
+        .spawn(async move { std::fs::read(auth_path) })
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("Couldn't read Codex's sign-in"),
+    };
+    let auth: CodexAuth =
+        serde_json::from_slice(&auth).context("Codex's sign-in file has an unknown format")?;
+    let Some(tokens) = auth
+        .tokens
+        .filter(|_| auth.auth_mode.as_deref() == Some("chatgpt"))
+    else {
+        return Ok(None);
+    };
+    if let Some(pools) = fetch_chatgpt_usage(http_client, &tokens).await? {
+        return Ok(Some(pools));
+    }
+    // The access token expired. Codex renews it and writes the new one back
+    // when it runs, so let Codex do it: the refresh token can be used only once,
+    // and renewing it here could race a running Codex and sign it out.
+    let codex = executor
+        .spawn(async move { find_codex_binary() })
+        .await
+        .context("Your Codex sign-in has expired. Run Codex once to renew it")?;
+    codex_rate_limits(codex, executor).await.map(Some)
+}
+
+/// `None` when ChatGPT rejects the access token.
+async fn fetch_chatgpt_usage(
+    http_client: Arc<dyn HttpClient>,
+    tokens: &CodexTokens,
+) -> Result<Option<Vec<acp::QuotaPool>>> {
+    let mut request = Request::get(CHATGPT_USAGE_URL)
+        .follow_redirects(RedirectPolicy::NoFollow)
+        .header("Accept", "application/json")
+        .header("Authorization", format!("Bearer {}", tokens.access_token));
+    if let Some(account_id) = &tokens.account_id {
+        request = request.header("ChatGPT-Account-Id", account_id.as_str());
+    }
+    let mut response = http_client
+        .send(request.body(AsyncBody::default())?)
+        .await
+        .context("Couldn't reach ChatGPT")?;
+    match response.status() {
+        status if status.is_success() => {}
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Ok(None),
+        status => bail!("ChatGPT answered with status {}", status.as_u16()),
+    }
+    let mut body = Vec::new();
+    response.body_mut().read_to_end(&mut body).await?;
+    let usage: WhamUsage =
+        serde_json::from_slice(&body).context("ChatGPT sent limits in an unknown format")?;
+    let limits = usage
+        .rate_limit
+        .context("This ChatGPT plan doesn't report rate limits")?;
+    let window = |window: WhamWindow| CodexWindow {
+        used_percent: window.used_percent,
+        window_duration_mins: window.limit_window_seconds.map(|seconds| seconds / 60),
+        resets_at: window.reset_at,
+    };
+    chatgpt_pools(CodexRateLimits {
+        primary: limits.primary_window.map(window),
+        secondary: limits.secondary_window.map(window),
+    })
+    .map(Some)
+}
+
+/// The Codex that Zzed installed with the Codex agent. A Codex on `PATH` is
+/// often a version manager's shim, which fails outside a project.
+fn find_codex_binary() -> Option<PathBuf> {
+    let binary = if cfg!(windows) { "codex.exe" } else { "codex" };
+    let packages = paths::external_agents_dir().join("registry/npx/codex-acp/node_modules/@openai");
+    std::fs::read_dir(packages)
+        .ok()?
+        .flatten()
+        .filter(|package| package.file_name().to_string_lossy().starts_with("codex-"))
+        .flat_map(|package| {
+            std::fs::read_dir(package.path().join("vendor"))
+                .into_iter()
+                .flatten()
+        })
+        .flatten()
+        .map(|target| target.path().join("bin").join(binary))
+        .find(|path| path.is_file())
+}
+
+/// Asks `codex app-server` for the limits, which renews an expired sign-in.
+async fn codex_rate_limits(
+    codex: PathBuf,
+    executor: BackgroundExecutor,
+) -> Result<Vec<acp::QuotaPool>> {
+    let mut child = util::command::new_command(&codex)
+        .arg("app-server")
+        .stdin(util::command::Stdio::piped())
+        .stdout(util::command::Stdio::piped())
+        .stderr(util::command::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Couldn't start Codex")?;
+    let mut stdin = child.stdin.take().context("Couldn't write to Codex")?;
+    let stdout = child.stdout.take().context("Couldn't read from Codex")?;
+    let requests = [
+        serde_json::json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "zzed", "title": "Zzed", "version": env!("CARGO_PKG_VERSION")}}}),
+        serde_json::json!({"method": "initialized"}),
+        serde_json::json!({"id": 2, "method": "account/rateLimits/read"}),
+    ];
+    for request in requests {
+        stdin.write_all(format!("{request}\n").as_bytes()).await?;
+    }
+    stdin.flush().await?;
+    let answer = async {
+        let mut lines = futures::io::BufReader::new(stdout).lines();
+        while let Some(line) = futures::StreamExt::next(&mut lines).await {
+            let line = line?;
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if message.get("id") != Some(&serde_json::json!(2)) {
+                continue;
+            }
+            let response: CodexResponse = serde_json::from_value(message)
+                .context("Codex sent limits in an unknown format")?;
+            if let Some(error) = response.error {
+                bail!("Codex couldn't read the limits: {}", error.message);
+            }
+            let result = response.result.context("Codex sent no limits")?;
+            return chatgpt_pools(result.rate_limits);
+        }
+        bail!("Codex stopped before sending the limits")
+    };
+    let mut timeout = executor.timer(CODEX_TIMEOUT).fuse();
+    let answer = answer.fuse();
+    futures::pin_mut!(answer);
+    futures::select_biased! {
+        answer = answer => answer,
+        _ = timeout => bail!("Codex didn't send the limits in time"),
+    }
+}
+
+fn chatgpt_pools(limits: CodexRateLimits) -> Result<Vec<acp::QuotaPool>> {
+    let meter = |id: &'static str, window: CodexWindow| {
+        acp::QuotaMeter::new(id)
+            .used_percent(window.used_percent)
+            .window(window.window_duration_mins.and_then(iso_window))
+            .resets_at(
+                window
+                    .resets_at
+                    .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+                    .map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            )
+    };
+    let meters = [("primary", limits.primary), ("secondary", limits.secondary)]
+        .into_iter()
+        .filter_map(|(id, window)| Some(meter(id, window?)))
+        .collect::<Vec<_>>();
+    if meters.is_empty() {
+        bail!("ChatGPT didn't report any limits");
+    }
+    Ok(vec![acp::QuotaPool::new("codex", meters)])
+}
+
+fn iso_window(minutes: i64) -> Option<String> {
+    const DAY: i64 = 24 * 60;
+    match minutes {
+        minutes if minutes <= 0 => None,
+        minutes if minutes % DAY == 0 => Some(format!("P{}D", minutes / DAY)),
+        minutes if minutes % 60 == 0 => Some(format!("PT{}H", minutes / 60)),
+        minutes => Some(format!("PT{minutes}M")),
+    }
 }
 
 struct SubscriptionUsage {
@@ -680,6 +964,12 @@ impl QuotaPanel {
             FactoryState::Failed(error) if is_droid => Some(error.clone()),
             _ => None,
         };
+        let chatgpt_error = self
+            .tracker
+            .read(cx)
+            .chatgpt_error
+            .clone()
+            .filter(|_| usage.name == "ChatGPT");
         let has_factory_key = is_droid && matches!(factory, FactoryState::Ready);
         let needs_key = is_droid && !has_factory_key;
         let age = usage.snapshot.as_ref().map(|snapshot| {
@@ -740,6 +1030,7 @@ impl QuotaPanel {
             .children(hint.map(|hint| Label::new(hint).size(LabelSize::Small).color(Color::Muted)))
             .children(
                 factory_error
+                    .or(chatgpt_error)
                     .map(|error| Label::new(error).size(LabelSize::Small).color(Color::Error)),
             )
             .when(needs_key, |this| this.child(self.render_factory_key(cx)))
@@ -841,6 +1132,68 @@ mod tests {
         let after_reset = time("2026-12-20T01:30:00Z");
         assert_eq!(tightest_percent(&snapshot, before_reset), Some(95.));
         assert_eq!(tightest_percent(&snapshot, after_reset), Some(14.));
+    }
+
+    #[test]
+    fn chatgpt_limits_become_a_five_hour_and_a_weekly_meter() {
+        let response: CodexResponse = serde_json::from_str(
+            r#"{"id":2,"result":{"rateLimits":{
+                "primary":{"usedPercent":22,"windowDurationMins":300,"resetsAt":1797816016},
+                "secondary":{"usedPercent":4,"windowDurationMins":10080,"resetsAt":1798323723},
+                "credits":{"hasCredits":false,"balance":"0"}}}}"#,
+        )
+        .expect("valid response");
+        let result = response.result.expect("result");
+        let pools = chatgpt_pools(result.rate_limits).expect("pools");
+        let meters = &pools[0].meters;
+        assert_eq!(meters.len(), 2);
+        assert_eq!(meter_label(&meters[0]), "5-hour limit");
+        assert_eq!(meter_label(&meters[1]), "Weekly limit");
+        assert_eq!(meters[0].used_percent, Some(22.));
+        assert_eq!(meters[1].resets_at.as_deref(), Some("2026-12-26T22:22:03Z"));
+
+        let empty = CodexRateLimits {
+            primary: None,
+            secondary: None,
+        };
+        assert!(chatgpt_pools(empty).is_err());
+    }
+
+    #[gpui::test]
+    async fn chatgpt_usage_is_read_with_the_codex_token(cx: &mut gpui::TestAppContext) {
+        let client = FakeHttpClient::create(|request| async move {
+            let authorized = request
+                .headers()
+                .get("Authorization")
+                .is_some_and(|value| value == "Bearer valid");
+            let account = request
+                .headers()
+                .get("ChatGPT-Account-Id")
+                .is_some_and(|value| value == "account");
+            if !(authorized && account) {
+                return Ok(Response::builder().status(401).body("".into())?);
+            }
+            Ok(Response::builder().status(200).body(
+                r#"{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":22,"limit_window_seconds":18000,"reset_at":1797816016},"secondary_window":null}}"#.into(),
+            )?)
+        });
+        let tokens = |token: &str| CodexTokens {
+            access_token: token.to_string(),
+            account_id: Some("account".to_string()),
+        };
+        let pools = fetch_chatgpt_usage(client.clone(), &tokens("valid"))
+            .await
+            .expect("usage")
+            .expect("accepted");
+        assert_eq!(pools[0].meters.len(), 1);
+        assert_eq!(meter_label(&pools[0].meters[0]), "5-hour limit");
+        assert!(
+            fetch_chatgpt_usage(client, &tokens("expired"))
+                .await
+                .expect("answer")
+                .is_none()
+        );
+        cx.run_until_parked();
     }
 
     #[test]
