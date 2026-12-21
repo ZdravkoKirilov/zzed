@@ -1118,6 +1118,7 @@ impl Render for QuotaPanel {
             .key_context("ZzedQuotaPanel")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
+            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .elevation_2(cx)
             .w(rems(22.))
             .p_3()
@@ -1246,6 +1247,41 @@ mod tests {
                 .is_none()
         );
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn panel_closes_on_a_click_outside_only(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        struct Root(Entity<QuotaPanel>);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let tracker = QuotaTracker::global(cx);
+            Root(cx.new(|cx| QuotaPanel::new(tracker, window, cx)))
+        });
+        let panel = root.read_with(cx, |root, _| root.0.clone());
+        let dismissed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|_, cx| {
+            let dismissed = dismissed.clone();
+            cx.subscribe(&panel, move |_, _: &DismissEvent, _| {
+                dismissed.set(dismissed.get() + 1)
+            })
+        });
+        cx.simulate_resize(gpui::size(px(900.), px(900.)));
+        cx.run_until_parked();
+
+        cx.simulate_click(gpui::point(px(40.), px(20.)), gpui::Modifiers::default());
+        assert_eq!(dismissed.get(), 0);
+        cx.simulate_click(gpui::point(px(800.), px(20.)), gpui::Modifiers::default());
+        assert_eq!(dismissed.get(), 1);
     }
 
     #[test]
