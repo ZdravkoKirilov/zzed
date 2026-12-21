@@ -2322,6 +2322,7 @@ impl Sidebar {
 
         self.prefetch_worktree_default_branches(cx);
 
+        self.load_last_opened_checkouts(cx); // Zzed: orders the worktree list.
         let worktree_attention = self.zzed_attention.refresh(multi_workspace.read(cx), cx);
         multi_workspace.update(cx, |multi_workspace, cx| {
             multi_workspace.set_worktree_attention(worktree_attention, cx);

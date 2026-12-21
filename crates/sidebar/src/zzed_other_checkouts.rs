@@ -1,18 +1,29 @@
 //! Zzed: notices agent threads that finish or wait on the user in a workspace
-//! other than the active one, and lists this window's other projects and
-//! worktrees below the current checkout's threads, so the user can switch to
-//! one with a click.
+//! other than the active one, and lists this window's projects and worktrees
+//! below the current checkout's threads, last opened first and with the current
+//! one marked, so the user can switch to another with a click.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cmp::Reverse,
+    path::{Path, PathBuf},
+};
 
-use util::paths::PathExt;
+use util::{ResultExt as _, paths::PathExt};
 
 use agent_client_protocol::v2::schema as acp;
+use chrono::{DateTime, Utc};
 use collections::{HashMap, HashSet};
 use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
-use gpui::{AnyElement, App, Context, Entity, EntityId, Window};
-use ui::{AgentThreadStatus, ListItem, ListItemSpacing, ListSubHeader, Tooltip, prelude::*};
-use workspace::{MultiWorkspace, PathList, Workspace, WorktreeAttention};
+use gpui::{AnyElement, App, Context, Entity, EntityId, Task, Window};
+use remote::{RemoteConnectionIdentity, RemoteConnectionOptions};
+use ui::{
+    AgentThreadStatus, CommonAnimationExt, ListItem, ListItemSpacing, ListSubHeader, Tooltip,
+    prelude::*,
+};
+use workspace::{
+    MultiWorkspace, PathList, SerializedWorkspaceLocation, Workspace, WorkspaceDb,
+    WorktreeAttention,
+};
 use zed_actions::SwitchWorktree;
 
 use crate::{
@@ -20,13 +31,63 @@ use crate::{
     workspace_path_list, zzed_worktree_filter,
 };
 
+/// A checkout's folders and the host they are on. It outlives the workspace, so
+/// a checkout keeps its place in the list after it's closed.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CheckoutKey {
+    host: Option<RemoteConnectionIdentity<'static>>,
+    paths: PathList,
+}
+
+impl CheckoutKey {
+    fn new(host: Option<&RemoteConnectionOptions>, paths: PathList) -> Self {
+        Self {
+            host: host.map(|host| host.identity().into_owned()),
+            paths,
+        }
+    }
+}
+
+/// When a checkout was last opened, later being greater.
+///
+/// The database's time is also bumped for every workspace of a window that gets
+/// focus, so it can't order what was opened in this session. A counter does
+/// that, and always ranks above the database's times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LastOpened {
+    BeforeThisSession(DateTime<Utc>),
+    InThisSession(u64),
+}
+
 #[derive(Default)]
 pub(crate) struct AttentionTracker {
     previous_statuses: HashMap<(EntityId, acp::SessionId), AgentThreadStatus>,
     unread: HashSet<(EntityId, acp::SessionId)>,
+    /// Workspaces with an agent thread that is working right now.
+    busy: HashSet<EntityId>,
+    last_opened: HashMap<CheckoutKey, LastOpened>,
+    current_checkout: Option<CheckoutKey>,
+    open_count: u64,
+    load_last_opened_task: Option<Task<()>>,
 }
 
 impl AttentionTracker {
+    fn record_current_checkout(&mut self, multi_workspace: &MultiWorkspace, cx: &App) {
+        let workspace = multi_workspace.workspace();
+        let paths = workspace_path_list(workspace, cx);
+        if paths.paths().is_empty() {
+            return;
+        }
+        let key = CheckoutKey::new(workspace.read(cx).project_group_key(cx).host(), paths);
+        if self.current_checkout.as_ref() == Some(&key) {
+            return;
+        }
+        self.open_count += 1;
+        self.last_opened
+            .insert(key.clone(), LastOpened::InThisSession(self.open_count));
+        self.current_checkout = Some(key);
+    }
+
     /// Updates from the live threads of every workspace in the window. The
     /// active workspace never needs attention: the user is looking at it, and
     /// switching to a workspace clears what it had.
@@ -35,10 +96,12 @@ impl AttentionTracker {
         multi_workspace: &MultiWorkspace,
         cx: &App,
     ) -> HashMap<EntityId, WorktreeAttention> {
+        self.record_current_checkout(multi_workspace, cx);
         let active_workspace_id = multi_workspace.workspace().entity_id();
         let mut statuses = HashMap::default();
         let mut unread = HashSet::default();
         let mut attention: HashMap<EntityId, WorktreeAttention> = HashMap::default();
+        let mut busy = HashSet::default();
         for workspace in multi_workspace.workspaces() {
             let workspace_id = workspace.entity_id();
             for info in all_thread_infos_for_workspace(workspace, cx) {
@@ -62,12 +125,54 @@ impl AttentionTracker {
                         );
                     }
                 }
+                if info.status == AgentThreadStatus::Running {
+                    busy.insert(workspace_id);
+                }
                 statuses.insert(key, info.status);
             }
         }
         self.previous_statuses = statuses;
         self.unread = unread;
+        self.busy = busy;
         attention
+    }
+}
+
+impl Sidebar {
+    /// Loads, once, when each checkout was last open in earlier sessions.
+    pub(crate) fn load_last_opened_checkouts(&mut self, cx: &mut Context<Self>) {
+        if self.zzed_attention.load_last_opened_task.is_some() {
+            return;
+        }
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let workspace = multi_workspace.read(cx).workspace().clone();
+        let fs = workspace.read(cx).app_state().fs.clone();
+        let db = WorkspaceDb::global(cx);
+        self.zzed_attention.load_last_opened_task = Some(cx.spawn(async move |this, cx| {
+            let Some(recent_workspaces) = db
+                .recent_project_workspaces_ungrouped(fs.as_ref())
+                .await
+                .log_err()
+            else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                for recent in recent_workspaces {
+                    let host = match &recent.location {
+                        SerializedWorkspaceLocation::Local => None,
+                        SerializedWorkspaceLocation::Remote(options) => Some(options),
+                    };
+                    let key = CheckoutKey::new(host, recent.paths);
+                    let opened = LastOpened::BeforeThisSession(recent.timestamp);
+                    let entry = this.zzed_attention.last_opened.entry(key).or_insert(opened);
+                    *entry = (*entry).max(opened);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 }
 
@@ -89,6 +194,8 @@ fn checkout_tooltip(
     let branch = checkout.branch.clone();
     let paths = checkout.paths.clone();
     let attention = checkout.attention;
+    let is_busy = checkout.is_busy;
+    let is_current = checkout.is_current;
     let is_open = matches!(checkout.target, CheckoutTarget::Open(_));
     Tooltip::element(move |_, cx| {
         v_flex()
@@ -112,7 +219,9 @@ fn checkout_tooltip(
                     .color(Color::Muted),
             )
             .child(
-                Label::new(if is_open {
+                Label::new(if is_current {
+                    "Current worktree."
+                } else if is_open {
                     "Open in this window. Click to switch to it."
                 } else {
                     "Not open. Click to open it here."
@@ -120,6 +229,13 @@ fn checkout_tooltip(
                 .size(LabelSize::Small)
                 .color(Color::Muted),
             )
+            .when(is_busy, |this| {
+                this.child(
+                    Label::new("An agent thread is working here")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
             .when_some(attention, |this, attention| {
                 this.child(
                     h_flex()
@@ -147,6 +263,9 @@ struct OtherCheckout {
     branch: Option<SharedString>,
     paths: SharedString,
     attention: Option<WorktreeAttention>,
+    is_busy: bool,
+    is_current: bool,
+    last_opened: Option<LastOpened>,
     target: CheckoutTarget,
 }
 
@@ -196,7 +315,11 @@ fn branch_by_path(workspaces: &[Entity<Workspace>], cx: &App) -> HashMap<PathBuf
     branch_by_path
 }
 
-fn other_projects(multi_workspace: &MultiWorkspace, cx: &App) -> Vec<OtherProject> {
+fn other_projects(
+    multi_workspace: &MultiWorkspace,
+    tracker: &AttentionTracker,
+    cx: &App,
+) -> Vec<OtherProject> {
     let active_workspace = multi_workspace.workspace();
     let workspaces = multi_workspace.workspaces().cloned().collect::<Vec<_>>();
     let branch_by_path = branch_by_path(&workspaces, cx);
@@ -219,14 +342,15 @@ fn other_projects(multi_workspace: &MultiWorkspace, cx: &App) -> Vec<OtherProjec
             first_workspace.clone()
         };
 
+        let last_opened = |paths: &PathList| {
+            let key = CheckoutKey::new(group.key.host(), paths.clone());
+            tracker.last_opened.get(&key).copied()
+        };
         let mut seen_paths: HashSet<PathList> = HashSet::default();
         let mut checkouts = Vec::new();
         for workspace in &open_workspaces {
             let paths = workspace_path_list(workspace, cx);
             seen_paths.insert(paths.clone());
-            if workspace == active_workspace {
-                continue;
-            }
             let name = workspace_menu_worktree_labels(workspace, cx)
                 .iter()
                 .map(|label| label.text())
@@ -241,6 +365,9 @@ fn other_projects(multi_workspace: &MultiWorkspace, cx: &App) -> Vec<OtherProjec
                 branch,
                 paths: display_paths(paths.paths()),
                 attention: multi_workspace.worktree_attention(workspace),
+                is_busy: tracker.busy.contains(&workspace.entity_id()),
+                is_current: workspace == active_workspace,
+                last_opened: last_opened(&paths),
                 target: CheckoutTarget::Open(workspace.clone()),
             });
         }
@@ -255,7 +382,8 @@ fn other_projects(multi_workspace: &MultiWorkspace, cx: &App) -> Vec<OtherProjec
                 .filter_map(|paths| paths.paths().first().cloned()),
         );
         for path in closed_paths {
-            if !seen_paths.insert(PathList::new(std::slice::from_ref(&path))) {
+            let paths = PathList::new(std::slice::from_ref(&path));
+            if !seen_paths.insert(paths.clone()) {
                 continue;
             }
             checkouts.push(OtherCheckout {
@@ -263,6 +391,9 @@ fn other_projects(multi_workspace: &MultiWorkspace, cx: &App) -> Vec<OtherProjec
                 branch: branch_by_path.get(&path).cloned(),
                 paths: display_paths(std::slice::from_ref(&path)),
                 attention: None,
+                is_busy: false,
+                is_current: false,
+                last_opened: last_opened(&paths),
                 target: CheckoutTarget::Closed {
                     source: source.clone(),
                     path,
@@ -273,12 +404,29 @@ fn other_projects(multi_workspace: &MultiWorkspace, cx: &App) -> Vec<OtherProjec
         if checkouts.is_empty() {
             continue;
         }
-        checkouts.sort_by(|a, b| a.name.cmp(&b.name));
+        // The current checkout leads even before the tracker has seen a switch to it.
+        checkouts.sort_by(|a, b| {
+            let recency =
+                |checkout: &OtherCheckout| Reverse((checkout.is_current, checkout.last_opened));
+            recency(a)
+                .cmp(&recency(b))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         projects.push(OtherProject {
             name: group.key.display_name(&path_detail_map),
             checkouts,
         });
     }
+    // Each project's first checkout is its most recent one. The sort is stable, so
+    // projects that were never opened keep the sidebar's order.
+    projects.sort_by_key(|project| {
+        Reverse(
+            project
+                .checkouts
+                .first()
+                .map(|checkout| (checkout.is_current, checkout.last_opened)),
+        )
+    });
     projects
 }
 
@@ -320,7 +468,7 @@ pub(crate) fn render(
         return None;
     }
     let multi_workspace = sidebar.multi_workspace.upgrade()?;
-    let projects = other_projects(multi_workspace.read(cx), cx);
+    let projects = other_projects(multi_workspace.read(cx), &sidebar.zzed_attention, cx);
     if projects.is_empty() {
         return None;
     }
@@ -340,10 +488,19 @@ pub(crate) fn render(
                 name,
                 branch,
                 attention,
+                is_busy,
+                is_current,
                 target,
                 ..
             } = checkout;
             let is_open = matches!(target, CheckoutTarget::Open(_));
+            let color = if is_current {
+                Color::Accent
+            } else if is_open {
+                Color::Default
+            } else {
+                Color::Muted
+            };
             let click_name = name.clone();
             list = list.child(
                 ListItem::new(("zzed-other-checkout", index))
@@ -357,20 +514,12 @@ pub(crate) fn render(
                             .child(
                                 Icon::new(IconName::GitWorktree)
                                     .size(IconSize::XSmall)
-                                    .color(if is_open {
-                                        Color::Default
-                                    } else {
-                                        Color::Muted
-                                    }),
+                                    .color(color),
                             )
                             .child(
                                 Label::new(name)
                                     .size(LabelSize::Small)
-                                    .color(if is_open {
-                                        Color::Default
-                                    } else {
-                                        Color::Muted
-                                    })
+                                    .color(color)
                                     .truncate(),
                             )
                             .when_some(branch, |this, branch| {
@@ -382,12 +531,35 @@ pub(crate) fn render(
                                 )
                             }),
                     )
-                    .when_some(attention, |this, attention| {
-                        this.end_slot(attention.dot(cx))
+                    .when(is_busy || is_current || attention.is_some(), |this| {
+                        this.end_slot(
+                            h_flex()
+                                .gap_1()
+                                .when(is_busy, |this| {
+                                    this.child(
+                                        Icon::new(IconName::LoadCircle)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted)
+                                            .with_rotate_animation(2),
+                                    )
+                                })
+                                .when_some(attention, |this, attention| {
+                                    this.child(attention.dot(cx))
+                                })
+                                .when(is_current, |this| {
+                                    this.child(
+                                        Icon::new(IconName::Check)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Accent),
+                                    )
+                                }),
+                        )
                     })
                     .tooltip(tooltip)
-                    .on_click(move |_, window, cx| {
-                        open_checkout(&target, click_name.clone(), window, cx);
+                    .when(!is_current, |this| {
+                        this.on_click(move |_, window, cx| {
+                            open_checkout(&target, click_name.clone(), window, cx);
+                        })
                     }),
             );
         }
@@ -400,4 +572,137 @@ pub(crate) fn render(
             .child(list)
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent::ThreadStore;
+    use agent_ui::{
+        terminal_thread_metadata_store::{TerminalThreadMetadataStore, TestTerminalMetadataDbName},
+        thread_metadata_store::{TestMetadataDbName, ThreadMetadataStore},
+    };
+    use fs::FakeFs;
+    use gpui::{TestAppContext, VisualTestContext};
+    use settings::SettingsStore;
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(TestMetadataDbName("ZZED_CHECKOUTS_THREADS".into()));
+            cx.set_global(TestTerminalMetadataDbName(
+                "ZZED_CHECKOUTS_TERMINALS".into(),
+            ));
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            ThreadStore::init_global(cx);
+            ThreadMetadataStore::init_global(cx);
+            TerminalThreadMetadataStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+    }
+
+    #[test]
+    fn test_this_session_ranks_above_earlier_ones() {
+        let earlier = LastOpened::BeforeThisSession(Utc::now());
+        assert!(LastOpened::InThisSession(1) > earlier);
+        assert!(LastOpened::InThisSession(2) > LastOpened::InThisSession(1));
+        assert!(Some(earlier) > None);
+    }
+
+    #[gpui::test]
+    async fn test_checkouts_are_listed_by_last_opened(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/alpha", serde_json::json!({ ".git": {}, "src": {} }))
+            .await;
+        fs.insert_tree("/beta", serde_json::json!({ ".git": {}, "src": {} }))
+            .await;
+        for name in ["never-opened", "wt-one", "wt-two"] {
+            fs.add_linked_worktree_for_repo(
+                Path::new("/alpha/.git"),
+                false,
+                git::repository::Worktree {
+                    path: PathBuf::from(format!("/{name}")),
+                    ref_name: Some(format!("refs/heads/{name}").into()),
+                    sha: "aaa".into(),
+                    is_main: false,
+                    is_bare: false,
+                },
+            )
+            .await;
+        }
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+        let mut projects = Vec::new();
+        for path in ["/alpha", "/wt-one", "/wt-two", "/beta"] {
+            let project = project::Project::test(fs.clone(), [path.as_ref()], cx).await;
+            project
+                .update(cx, |project, cx| project.git_scans_complete(cx))
+                .await;
+            projects.push(project);
+        }
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            MultiWorkspace::test_new(projects[0].clone(), window, cx)
+        });
+        let sidebar =
+            cx.update(|window, cx| cx.new(|cx| Sidebar::new(multi_workspace.clone(), window, cx)));
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.register_sidebar(sidebar.clone(), cx);
+            multi_workspace.toggle_sidebar(window, cx);
+        });
+        cx.run_until_parked();
+        let mut workspaces = vec![
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone()),
+        ];
+        for project in &projects[1..] {
+            workspaces.push(
+                multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+                    multi_workspace.test_add_workspace(project.clone(), window, cx)
+                }),
+            );
+            cx.run_until_parked();
+        }
+
+        let open = |index: usize, cx: &mut VisualTestContext| {
+            multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+                multi_workspace.activate(workspaces[index].clone(), None, window, cx);
+            });
+            cx.run_until_parked();
+            sidebar.read_with(cx, |sidebar, cx| {
+                other_projects(multi_workspace.read(cx), &sidebar.zzed_attention, cx)
+                    .into_iter()
+                    .map(|project| {
+                        let checkouts = project
+                            .checkouts
+                            .into_iter()
+                            .map(|checkout| {
+                                let marker = if checkout.is_current { "*" } else { "" };
+                                format!("{marker}{}", checkout.name)
+                            })
+                            .collect::<Vec<_>>();
+                        format!("{}: {}", project.name, checkouts.join(", "))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        open(0, cx);
+        open(3, cx);
+        assert_eq!(
+            open(1, cx),
+            ["alpha: *wt-one, main, wt-two, never-opened", "beta: main"],
+        );
+        assert_eq!(
+            open(2, cx),
+            ["alpha: *wt-two, wt-one, main, never-opened", "beta: main"],
+        );
+        assert_eq!(
+            open(3, cx),
+            ["beta: *main", "alpha: wt-two, wt-one, main, never-opened"],
+        );
+    }
 }
