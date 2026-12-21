@@ -139,6 +139,56 @@ pub(crate) fn thread_transcript(
         .get(&project.entity_id())?
         .upgrade()?;
     let title = metadata.display_title();
+    let load = load_saved_thread(&metadata, session_id.clone(), project, store, cx);
+    Some(cx.spawn(async move |cx| match load.await {
+        Ok(thread) => thread.read_with(cx, |thread, cx| thread.zzed_condensed_transcript(cx)),
+        Err(error) => {
+            log::warn!("could not load referenced thread {title}: {error:#}");
+            format!("[Thread \"{title}\" could not be loaded: {error}]")
+        }
+    }))
+}
+
+/// Loads a saved thread that no view shows, after `delay`. `None` when no window has its
+/// project open, or its agent isn't installed there.
+pub(crate) fn load_thread_in_background(
+    metadata: ThreadMetadata,
+    delay: Duration,
+    cx: &App,
+) -> Option<Task<Result<Entity<AcpThread>>>> {
+    let session_id = metadata.session_id.clone()?;
+    let agent = Agent::from(metadata.agent_id.clone());
+    let store = cx
+        .try_global::<ConnectionStores>()?
+        .0
+        .values()
+        .filter_map(|store| store.upgrade())
+        .find(|store| {
+            let store = store.read(cx);
+            thread_belongs_to_project(&metadata, store.project(), cx)
+                && (store.entry(&agent).is_some()
+                    || crate::zzed_thread_tab::is_agent_installed(&agent, store.project(), cx))
+        })?
+        .downgrade();
+    Some(cx.spawn(async move |cx| {
+        cx.background_executor().timer(delay).await;
+        let store = store.upgrade().context("its project was closed")?;
+        let load = cx.update(|cx| {
+            let project = store.read(cx).project().clone();
+            load_saved_thread(&metadata, session_id, project, store, cx)
+        });
+        load.await
+    }))
+}
+
+fn load_saved_thread(
+    metadata: &ThreadMetadata,
+    session_id: acp::SessionId,
+    project: Entity<Project>,
+    store: Entity<AgentConnectionStore>,
+    cx: &mut App,
+) -> Task<Result<Entity<AcpThread>>> {
+    let title = metadata.display_title();
     let agent = Agent::from(metadata.agent_id.clone());
     let fs = <dyn Fs>::global(cx);
     let connection = store.update(cx, |store, cx| {
@@ -147,35 +197,19 @@ pub(crate) fn thread_transcript(
             .read(cx)
             .wait_for_connection()
     });
-    let session_id = session_id.clone();
     let work_dirs = metadata.folder_paths().clone();
     let timeout = cx.background_executor().timer(LOAD_TIMEOUT);
-    Some(cx.spawn(async move |cx| {
-        let load = load_transcript(
-            connection,
-            session_id,
-            project,
-            work_dirs,
-            title.clone(),
-            cx,
-        )
-        .fuse();
+    cx.spawn(async move |cx| {
+        let load = load_session(connection, session_id, project, work_dirs, title, cx).fuse();
         futures::pin_mut!(load);
-        let loaded = futures::select_biased! {
+        futures::select_biased! {
             loaded = load => loaded,
             _ = timeout.fuse() => Err(anyhow::anyhow!(
                 "the agent didn't load it within {} seconds",
                 LOAD_TIMEOUT.as_secs()
             )),
-        };
-        match loaded {
-            Ok(content) => content,
-            Err(error) => {
-                log::warn!("could not load referenced thread {title}: {error:#}");
-                format!("[Thread \"{title}\" could not be loaded: {error}]")
-            }
         }
-    }))
+    })
 }
 
 // Loading a thread that isn't open starts its agent and replays the session,
@@ -210,7 +244,7 @@ pub(crate) fn thread_in_same_worktree(
         && metadata.folder_paths() == project.worktree_paths(cx).folder_path_list()
 }
 
-async fn load_transcript(
+async fn load_session(
     connection: futures::future::Shared<
         Task<Result<crate::agent_connection_store::AgentConnectedState, acp_thread::LoadError>>,
     >,
@@ -219,7 +253,7 @@ async fn load_transcript(
     work_dirs: workspace::PathList,
     title: SharedString,
     cx: &mut AsyncApp,
-) -> Result<String> {
+) -> Result<Entity<AcpThread>> {
     let state = connection
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -228,15 +262,13 @@ async fn load_transcript(
         connection.supports_load_session(),
         "this agent can't load past sessions"
     );
-    let thread: Entity<AcpThread> = cx
-        .update(|cx| {
-            connection
-                .clone()
-                .load_session(session_id, project, work_dirs, Some(title), cx)
-        })
-        .await
-        .context("loading the session")?;
-    Ok(thread.read_with(cx, |thread, cx| thread.zzed_condensed_transcript(cx)))
+    cx.update(|cx| {
+        connection
+            .clone()
+            .load_session(session_id, project, work_dirs, Some(title), cx)
+    })
+    .await
+    .context("loading the session")
 }
 
 /// Opens a read-only tab with the transcript a reference to this thread

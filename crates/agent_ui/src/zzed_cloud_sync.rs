@@ -4,17 +4,18 @@
 //! sync off this module only registers its actions. See the `zzed_sync` crate for the
 //! encryption, the database, what's stored locally, and what the first version leaves out.
 //!
-//! A session is uploaded once a turn completes in it while sync is on, so older chats
-//! appear on other devices when they're next used.
+//! Everything runs by itself: each completed turn, rename and archiving is uploaded, chats
+//! from before sync was set up are backfilled, and other devices' changes are pulled at
+//! startup, when a window gets focus, and every few minutes.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use acp_thread::{AcpThread, AcpThreadEvent, AgentThreadEntry, ThreadStatus};
 use agent::ZED_AGENT_ID;
 use agent_client_protocol::v2::schema as acp;
 use anyhow::{Context as _, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use collections::HashMap;
 use db::kvp::KeyValueStore;
 use futures::FutureExt as _;
@@ -42,8 +43,12 @@ use crate::zzed_thread_tab::zzed_continue_thread::open_continue_dialog;
 use crate::zzed_thread_tab::{ContinueSource, is_agent_installed, is_ephemeral};
 use crate::{Agent, thread_metadata_store};
 
+mod backfill;
 mod configure_modal;
+mod status_item;
 mod transcript_tab;
+
+pub use status_item::CloudSyncStatusItem;
 
 actions!(
     zzed,
@@ -66,7 +71,9 @@ const CREDENTIALS_USER: &str = "zzed";
 
 const MAX_TURN_BYTES: usize = 256 * 1024;
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
-const PULL_INTERVAL: Duration = Duration::from_secs(2 * 60);
+const PULL_INTERVAL: TimeDelta = TimeDelta::minutes(2);
+/// Pulls while no window gets focus.
+const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Threads notify on every streamed token; renames and archiving can wait a little.
 const METADATA_DELAY: Duration = Duration::from_secs(2);
 
@@ -89,12 +96,20 @@ struct CloudSync {
     report_result: bool,
     is_working: bool,
     worker: Task<()>,
-    last_pull: Option<Instant>,
+    /// The latest request's failure, until one succeeds.
+    last_error: Option<SharedString>,
+    /// When there was last nothing left to do. Wall clock times, since `Instant` stands
+    /// still while a Mac sleeps.
+    last_synced: Option<DateTime<Utc>>,
+    last_pull: Option<DateTime<Utc>>,
     last_uploads: HashMap<String, (EntityId, TurnUpload)>,
     /// Pulled sessions as sidebar rows, including those that exist locally.
     rows: Vec<ThreadMetadata>,
     row_ids: HashMap<String, ThreadId>,
     metadata_check: Option<Task<()>>,
+    /// Runs while sync is on.
+    poll: Option<Task<()>>,
+    backfill: backfill::Backfill,
     _subscription: Subscription,
 }
 
@@ -241,11 +256,15 @@ impl CloudSync {
             report_result: false,
             is_working: false,
             worker: Task::ready(()),
+            last_error: None,
+            last_synced: None,
             last_pull: None,
             last_uploads: HashMap::default(),
             rows: Vec::new(),
             row_ids: HashMap::default(),
             metadata_check: None,
+            poll: None,
+            backfill: Default::default(),
             _subscription: cx.observe(&ThreadMetadataStore::global(cx), |this, _, cx| {
                 this.check_metadata_soon(cx)
             }),
@@ -313,6 +332,9 @@ impl CloudSync {
                 {
                     this.state.clear();
                     this.last_uploads.clear();
+                    this.last_pull = None;
+                    this.last_synced = None;
+                    this.backfill = Default::default();
                 }
                 this.database_url = Some(database_url);
                 this.config = Some(config);
@@ -331,7 +353,11 @@ impl CloudSync {
         self.paused = None;
         self.report_result = false;
         self.pull_requested = false;
+        self.last_error = None;
+        self.last_synced = None;
         self.last_pull = None;
+        self.poll = None;
+        self.backfill = Default::default();
         self.last_uploads.clear();
         self.state.clear();
         self.remote_changed(cx);
@@ -355,6 +381,8 @@ impl CloudSync {
 
     fn sync_now(&mut self, cx: &mut Context<Self>) {
         self.paused = None;
+        self.last_error = None;
+        cx.notify();
         dismiss_app_notification(&NotificationId::unique::<CloudSyncPaused>(), cx);
         self.report_result = true;
         self.pull_requested = true;
@@ -371,7 +399,7 @@ impl CloudSync {
         if self.config.is_none()
             || self
                 .last_pull
-                .is_some_and(|last_pull| last_pull.elapsed() < PULL_INTERVAL)
+                .is_some_and(|last_pull| (Utc::now() - last_pull).abs() < PULL_INTERVAL)
         {
             return;
         }
@@ -379,11 +407,29 @@ impl CloudSync {
         self.wake(cx);
     }
 
+    fn start_polling(&mut self, cx: &mut Context<Self>) {
+        if self.poll.is_some() {
+            return;
+        }
+        self.poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                if this.update(cx, |this, cx| this.pull_if_stale(cx)).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
     fn wake(&mut self, cx: &mut Context<Self>) {
+        if self.config.is_some() {
+            self.start_polling(cx);
+        }
         if self.is_working || self.config.is_none() || self.paused.is_some() {
             return;
         }
         self.is_working = true;
+        cx.notify();
         self.worker = cx.spawn(async move |this, cx| Self::work(this, cx).await);
     }
 
@@ -427,6 +473,10 @@ impl CloudSync {
 
     /// Uploads go first, so that a pull doesn't bring back what's about to change.
     fn next_step(&mut self, cx: &mut Context<Self>) -> Option<Step> {
+        // Only with nothing left to upload, so that an offline device doesn't pile up jobs.
+        if self.last_pull.is_some() && !self.pull_requested && self.state.waiting_jobs() == 0 {
+            self.continue_backfill(cx);
+        }
         let step = match (&self.config, &self.client) {
             (Some(config), None) => Some(Step::Connect {
                 http_client: self.http_client.clone(),
@@ -443,6 +493,10 @@ impl CloudSync {
         };
         if step.is_none() {
             self.is_working = false;
+            if self.last_pull.is_some() {
+                self.last_synced = Some(Utc::now());
+            }
+            cx.notify();
             if std::mem::take(&mut self.report_result) {
                 show_result("Agent sessions are synced.".to_string(), cx);
             }
@@ -451,12 +505,14 @@ impl CloudSync {
     }
 
     fn step_done(&mut self, result: StepResult, cx: &mut Context<Self>) {
+        self.last_error = None;
+        cx.notify();
         match result {
             StepResult::Connected(client) => self.client = Some(Arc::new(client)),
             StepResult::Uploaded => {}
             StepResult::Pulled { changed } => {
                 self.pull_requested = false;
-                self.last_pull = Some(Instant::now());
+                self.last_pull = Some(Utc::now());
                 if changed {
                     self.remote_changed(cx);
                 }
@@ -465,6 +521,8 @@ impl CloudSync {
     }
 
     fn step_failed(&mut self, error: SyncError, cx: &mut Context<Self>) {
+        self.last_error = Some(error.to_string().into());
+        cx.notify();
         if error.needs_user() {
             self.is_working = false;
             self.report_result = false;
@@ -477,6 +535,7 @@ impl CloudSync {
     fn pause(&mut self, reason: SharedString, cx: &mut Context<Self>) {
         self.client = None;
         self.paused = Some(reason.clone());
+        cx.notify();
         show_app_notification(NotificationId::unique::<CloudSyncPaused>(), cx, move |cx| {
             cx.new(|cx| {
                 MessageNotification::new(format!("Cloud sync paused. {reason}"), cx)
@@ -491,6 +550,7 @@ impl CloudSync {
     }
 
     fn remote_changed(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
         self.rebuild_rows();
         // The sidebar already follows this store.
         ThreadMetadataStore::global(cx).update(cx, |_, cx| cx.notify());
@@ -583,6 +643,16 @@ impl CloudSync {
     }
 
     fn turn_completed(&mut self, thread: &Entity<AcpThread>, cx: &mut Context<Self>) {
+        self.upload_turns(thread, true, cx);
+        self.wake(cx);
+    }
+
+    fn upload_turns(
+        &mut self,
+        thread: &Entity<AcpThread>,
+        claim_ownership: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(metadata) = self.syncable_metadata(thread, cx) else {
             return;
         };
@@ -620,8 +690,7 @@ impl CloudSync {
             self.last_uploads
                 .insert(session_id, (thread_entity_id, *newest));
         }
-        self.enqueue_session(&metadata, true);
-        self.wake(cx);
+        self.enqueue_session(&metadata, claim_ownership);
     }
 
     fn check_metadata_soon(&mut self, cx: &mut Context<Self>) {

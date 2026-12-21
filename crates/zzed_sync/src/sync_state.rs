@@ -15,6 +15,8 @@ const TRACKED: &str = "zzed_sync_tracked";
 const REMOTE: &str = "zzed_sync_remote";
 const CURSOR: &str = "zzed_sync_cursor";
 const REVISION_KEY: &str = "revision";
+const BACKFILL: &str = "zzed_sync_backfill";
+const PENDING_KEY: &str = "pending";
 
 /// One upload. Repeating any of them is harmless, so a job is only forgotten once the
 /// database confirmed it.
@@ -74,6 +76,7 @@ struct Inner {
     tracked: BTreeMap<String, TrackedSession>,
     remote: BTreeMap<String, RemoteSession>,
     revision: i64,
+    backfill: Option<BTreeMap<String, u32>>,
 }
 
 pub struct SyncState {
@@ -102,6 +105,10 @@ impl SyncState {
             .into_iter()
             .next()
             .map_or(0, |(_, revision)| revision);
+        inner.backfill = read_all(&store, BACKFILL)?
+            .into_iter()
+            .next()
+            .map(|(_, pending)| pending);
         Ok(Self {
             store,
             inner: Mutex::new(inner),
@@ -111,7 +118,7 @@ impl SyncState {
     /// Forgets everything. The database and the local threads are left alone.
     pub fn clear(&self) {
         *self.inner.lock() = Inner::default();
-        for namespace in [JOBS, TRACKED, REMOTE, CURSOR] {
+        for namespace in [JOBS, TRACKED, REMOTE, CURSOR, BACKFILL] {
             write(&self.store, move |connection| {
                 connection
                     .exec_bound::<&str>("DELETE FROM scoped_kv_store WHERE namespace = (?)")?(
@@ -215,6 +222,17 @@ impl SyncState {
             tracked.next_seq = tracked.next_seq.saturating_add(shift);
             self.write_row(TRACKED, session_id.to_string(), tracked);
         }
+    }
+
+    /// The sessions from before sync was set up whose transcripts still have to be
+    /// uploaded, with the failed attempts so far. `None` until the backfill started.
+    pub fn backfill(&self) -> Option<BTreeMap<String, u32>> {
+        self.inner.lock().backfill.clone()
+    }
+
+    pub fn set_backfill(&self, pending: BTreeMap<String, u32>) {
+        self.write_row(BACKFILL, PENDING_KEY.to_string(), &pending);
+        self.inner.lock().backfill = Some(pending);
     }
 
     pub fn tracked(&self, session_id: &str) -> Option<TrackedSession> {

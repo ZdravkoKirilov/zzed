@@ -9,7 +9,7 @@
 //! - Syncing the agents' own session files (`~/.claude/projects`, `~/.factory/sessions`),
 //!   which native resume on a different host would need.
 //! - Zed Agent's `threads.db`; its chats sync as transcripts only.
-//! - Realtime updates; other devices' changes arrive when a window gets focus.
+//! - Realtime updates; other devices' changes arrive with the next pull.
 
 mod crypto;
 mod sync_state;

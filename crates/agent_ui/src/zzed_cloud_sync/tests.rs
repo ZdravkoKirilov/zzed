@@ -1,10 +1,15 @@
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::TestAppContext;
 use remote::SshConnectionOptions;
 use workspace::PathList;
 
+use super::status_item::SyncStatus;
 use super::*;
+use crate::agent_connection_store::AgentConnectionStore;
+use crate::conversation_view::tests::StubAgentServer;
+use crate::zzed_thread_reference::register_connection_store;
 
 const PROJECT: &str = "/project";
 
@@ -208,4 +213,156 @@ async fn deleting_a_thread_only_touches_synced_sessions(cx: &mut TestAppContext)
     });
     assert_eq!(state.waiting_jobs(), 1);
     assert!(listed(None, cx).is_empty());
+}
+
+#[gpui::test]
+async fn backfill_uploads_every_chat_once(cx: &mut TestAppContext) {
+    let (sync, state) = init_test(cx);
+    let chat = |session_id: &str, days: i64, archived: bool| ThreadMetadata {
+        updated_at: Utc::now() - TimeDelta::days(days),
+        archived,
+        ..local_thread(session_id, None)
+    };
+    store(cx).update(cx, |store, cx| {
+        for metadata in [
+            chat("recent", 1, false),
+            chat("old", 40, false),
+            chat("archived", 1, true),
+            chat("elsewhere", 1, false),
+            ThreadMetadata {
+                session_id: None,
+                ..chat("draft", 1, false)
+            },
+        ] {
+            store.save(metadata, cx);
+        }
+    });
+    let remote = remote_session(&chat("elsewhere", 1, false), "other-device");
+    pull(&sync, vec![remote], cx);
+
+    sync.update(cx, |sync, cx| sync.continue_backfill(cx));
+    // The chat another device uploaded isn't uploaded over, only followed.
+    assert_eq!(state.waiting_jobs(), 3);
+    assert_eq!(state.tracked_sessions().len(), 4);
+    assert_eq!(
+        state.remote("elsewhere").expect("session").owner_device,
+        "other-device"
+    );
+
+    // Only recent chats without a transcript are left, waiting for their project.
+    sync.update(cx, |sync, cx| sync.continue_backfill(cx));
+    let pending = state.backfill().expect("started");
+    assert_eq!(pending.into_keys().collect::<Vec<_>>(), ["recent"]);
+    assert_eq!(state.waiting_jobs(), 3);
+
+    sync.update(cx, |sync, cx| sync.disable(cx))
+        .await
+        .expect("disable");
+    sync.update(cx, |sync, cx| sync.continue_backfill(cx));
+    assert_eq!(state.waiting_jobs(), 0);
+    assert!(state.backfill().is_none());
+}
+
+#[gpui::test]
+async fn backfill_loads_a_chat_through_its_agent(cx: &mut TestAppContext) {
+    let (sync, state) = init_test(cx);
+    let fs = fs::FakeFs::new(cx.executor());
+    fs.insert_tree(PROJECT, serde_json::json!({})).await;
+    cx.update(|cx| {
+        <dyn fs::Fs>::set_global(fs.clone(), cx);
+        agent::ThreadStore::init_global(cx);
+    });
+    let project = project::Project::test(fs, [PROJECT.as_ref()], cx).await;
+    let connection = acp_thread::StubAgentConnection::new().with_supports_load_session(true);
+    let agent_id = AgentId::new("claude-acp");
+    let connections = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+    cx.update(|cx| {
+        let server = Rc::new(StubAgentServer::new(connection.clone()));
+        connections.update(cx, |connections, cx| {
+            connections.request_connection(Agent::from(agent_id), server, cx);
+        });
+        register_connection_store(&project, &connections, cx);
+    });
+    let chat = ThreadMetadata {
+        updated_at: Utc::now(),
+        ..local_thread("saved", None)
+    };
+    store(cx).update(cx, |store, cx| store.save(chat, cx));
+
+    connection.set_next_load_error(anyhow::anyhow!("the agent is busy"));
+    sync.update(cx, |sync, cx| sync.continue_backfill(cx));
+    let load = |cx: &mut TestAppContext| {
+        sync.update(cx, |sync, cx| sync.continue_backfill(cx));
+        cx.executor().advance_clock(backfill::PAUSE * 2);
+        cx.run_until_parked();
+    };
+    load(cx);
+    assert_eq!(state.backfill().expect("started").get("saved"), Some(&1));
+    // Not again until the next launch.
+    load(cx);
+    assert_eq!(state.backfill().expect("started").get("saved"), Some(&1));
+
+    sync.update(cx, |sync, _| sync.backfill = Default::default());
+    load(cx);
+    assert!(state.backfill().expect("started").is_empty());
+    assert!(state.tracked("saved").is_some());
+}
+
+#[gpui::test]
+async fn status_follows_the_requests(cx: &mut TestAppContext) {
+    let (sync, state) = init_test(cx);
+    let status = |cx: &mut TestAppContext| sync.read_with(cx, |sync, _| sync.status());
+    assert_eq!(status(cx), Some(SyncStatus::Idle { last_synced: None }));
+
+    let updates = Rc::new(std::cell::Cell::new(0));
+    let _subscription = cx.update(|cx| {
+        let updates = updates.clone();
+        cx.observe(&sync, move |_, _| updates.set(updates.get() + 1))
+    });
+    state.enqueue(Job::Delete {
+        session_id: "s1".to_string(),
+    });
+    sync.update(cx, |sync, _| sync.is_working = true);
+    assert_eq!(status(cx), Some(SyncStatus::Syncing { waiting: 1 }));
+
+    sync.update(cx, |sync, cx| {
+        sync.step_failed(SyncError::Unavailable("offline".to_string()), cx)
+    });
+    let failing = status(cx).expect("sync is on");
+    assert!(matches!(failing, SyncStatus::Failing { waiting: 1, .. }));
+    assert_eq!(
+        failing.describe(Utc::now()),
+        "Could not reach Turso: offline. 1 upload waiting, retrying."
+    );
+
+    sync.update(cx, |sync, cx| sync.step_done(StepResult::Uploaded, cx));
+    assert_eq!(status(cx), Some(SyncStatus::Syncing { waiting: 1 }));
+
+    state.clear();
+    sync.update(cx, |sync, cx| {
+        sync.step_done(StepResult::Pulled { changed: false }, cx);
+        assert!(sync.next_step(cx).is_none());
+    });
+    let Some(SyncStatus::Idle {
+        last_synced: Some(last_synced),
+    }) = status(cx)
+    else {
+        panic!("should be idle");
+    };
+    let idle = status(cx).expect("sync is on");
+    let after = |minutes| idle.describe(last_synced + TimeDelta::minutes(minutes));
+    assert_eq!(after(0), "Last synced just now");
+    assert_eq!(after(7), "Last synced 7 min ago");
+    assert_eq!(after(125), "Last synced 2 h ago");
+
+    sync.update(cx, |sync, cx| {
+        sync.step_failed(SyncError::Unauthorized("expired".to_string()), cx)
+    });
+    assert!(matches!(status(cx), Some(SyncStatus::Paused { .. })));
+    assert!(updates.get() >= 4, "the status item hears of each change");
+
+    sync.update(cx, |sync, cx| sync.disable(cx))
+        .await
+        .expect("disable");
+    assert_eq!(status(cx), None);
 }

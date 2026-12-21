@@ -474,9 +474,12 @@ async fn queue_survives_restart_and_failures() {
         let error = upload_next(&client, &state).await.err();
         assert!(matches!(error, Some(SyncError::Unavailable(_))));
     }
+    let pending = std::collections::BTreeMap::from([("s2".to_string(), 1)]);
+    state.set_backfill(pending.clone());
     state.flush_writes().await;
 
     let restarted = SyncState::load(store.clone()).expect("state");
+    assert_eq!(restarted.backfill(), Some(pending));
     assert_eq!(restarted.waiting_jobs(), 2);
     assert_eq!(restarted.next_seq("s1"), 1);
     turso.set_offline(false);
