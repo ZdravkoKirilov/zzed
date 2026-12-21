@@ -36,6 +36,7 @@ const FACTORY_LIMITS_URL: &str = "https://api.factory.ai/api/billing/limits";
 const FACTORY_CREDENTIALS_URL: &str = "https://api.factory.ai";
 const FACTORY_KEYS_PAGE: &str = "https://app.factory.ai/settings/api-keys";
 const DROID_AGENT: &str = "factory-droid";
+const DROID_CORE_POOL: &str = "core";
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CHATGPT_AGENT: &str = "chatgpt";
 const CODEX_TIMEOUT: Duration = Duration::from_secs(20);
@@ -335,7 +336,7 @@ fn factory_pools(body: &[u8], now: DateTime<Utc>) -> Result<Vec<acp::QuotaPool>>
     };
     let mut pools = vec![pool("standard", "Standard usage", &limits.standard)];
     if let Some(core) = &limits.core {
-        pools.push(pool("core", "Droid Core", core));
+        pools.push(pool(DROID_CORE_POOL, "Droid Core", core));
     }
     if let Some(cents) = response.extra_usage_balance_cents {
         pools.push(
@@ -834,6 +835,7 @@ struct QuotaPanel {
     tracker: Entity<QuotaTracker>,
     key_editor: Entity<Editor>,
     focus_handle: FocusHandle,
+    droid_core_expanded: bool,
     _subscription: Subscription,
 }
 
@@ -858,6 +860,7 @@ impl QuotaPanel {
             tracker,
             key_editor,
             focus_handle: cx.focus_handle(),
+            droid_core_expanded: false,
             _subscription: subscription,
         }
     }
@@ -998,6 +1001,55 @@ impl QuotaPanel {
                 })
                 .collect::<Vec<_>>();
             if meters.is_empty() {
+                continue;
+            }
+            if is_droid && pool.pool_id.0.as_ref() == DROID_CORE_POOL {
+                let expanded = self.droid_core_expanded;
+                // Shown while folded, so a limit that is nearly used up isn't hidden.
+                let percent = pool
+                    .meters
+                    .iter()
+                    .filter_map(|meter| current_percent(meter, now))
+                    .max_by(f64::total_cmp);
+                let toggle = cx.listener(|this: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                    this.droid_core_expanded = !this.droid_core_expanded;
+                    cx.notify();
+                });
+                rows.push(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .id("zzed-quota-droid-core")
+                                .cursor_pointer()
+                                .justify_between()
+                                .on_click(toggle)
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Icon::new(if expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted),
+                                        )
+                                        .children(pool.label.clone().map(|label| {
+                                            Label::new(label)
+                                                .size(LabelSize::XSmall)
+                                                .color(Color::Muted)
+                                        })),
+                                )
+                                .children(percent.filter(|_| !expanded).map(|percent| {
+                                    Label::new(format!("{percent:.0}%"))
+                                        .size(LabelSize::Small)
+                                        .color(percent_color(percent))
+                                })),
+                        )
+                        .when(expanded, |this| this.children(meters)),
+                );
                 continue;
             }
             rows.push(
