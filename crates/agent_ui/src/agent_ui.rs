@@ -30,6 +30,7 @@ pub mod thread_worktree_archive;
 pub mod threads_archive_view;
 mod ui;
 mod unicode_confusables;
+pub mod zzed_cloud_sync;
 pub mod zzed_quota;
 mod zzed_quote;
 pub mod zzed_thread_reference;
@@ -687,6 +688,7 @@ pub fn init(
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
+    zzed_cloud_sync::init(cx); // Zzed
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(

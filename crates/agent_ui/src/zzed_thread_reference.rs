@@ -113,6 +113,11 @@ pub(crate) fn thread_transcript(
     let project = project.upgrade()?;
     let metadata = ThreadMetadataStore::try_global(cx)
         .and_then(|store| store.read(cx).entry_by_session(session_id).cloned());
+    if metadata.is_none()
+        && let Some(transcript) = crate::zzed_cloud_sync::handoff_transcript(session_id, cx)
+    {
+        return Some(transcript);
+    }
     if let Some(metadata) = &metadata
         && !thread_belongs_to_project(metadata, &project, cx)
     {

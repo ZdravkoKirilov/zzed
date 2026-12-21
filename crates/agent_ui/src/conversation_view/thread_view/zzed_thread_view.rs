@@ -23,6 +23,28 @@ pub(super) struct QuoteReply {
 }
 
 impl ThreadView {
+    /// Says that a synced thread went on without this device (see `zzed_cloud_sync`).
+    pub(super) fn zzed_render_continued_elsewhere(&self, cx: &App) -> Option<AnyElement> {
+        if !crate::zzed_cloud_sync::continued_elsewhere(self.thread.read(cx).session_id(), cx) {
+            return None;
+        }
+        Some(
+            h_flex()
+                .gap_1()
+                .child(
+                    Icon::new(IconName::CloudDownload)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .child(
+                    Label::new("Continued on another device")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Renames the thread from outside its title editor (a thread tab), the way
     /// finishing an edit in the title editor does.
     pub fn rename(&mut self, title: SharedString, window: &mut Window, cx: &mut Context<Self>) {

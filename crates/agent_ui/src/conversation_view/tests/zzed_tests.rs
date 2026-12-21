@@ -329,3 +329,67 @@ async fn test_code_span_links_resolve_in_the_thread_work_dir(cx: &mut TestAppCon
         })
     );
 }
+
+#[gpui::test]
+async fn test_cloud_sync_queues_completed_turns_and_claims_ownership(cx: &mut TestAppContext) {
+    init_test(cx);
+    let state = cx.update(crate::zzed_cloud_sync::init_for_test);
+    let connection = StubAgentConnection::new();
+    let reply = |text: &str| {
+        vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(text.into()),
+        )]
+    };
+    connection.set_next_prompt_updates(reply("first reply"));
+    let (conversation_view, cx) =
+        setup_full_size_conversation_and_send(connection.clone(), "first", cx).await;
+    let thread = active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+    let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+    assert_eq!(state.next_seq(&session_id.0), 1);
+    // The turn and the session's row.
+    assert_eq!(state.waiting_jobs(), 2);
+    let tracked = state.tracked(&session_id.0).expect("the session is synced");
+    assert_eq!(tracked.uploaded_metadata.host_device, "this-device");
+
+    state.merge(
+        vec![zzed_sync::RemoteSession {
+            session_id: session_id.0.to_string(),
+            agent_id: "stub".to_string(),
+            metadata: tracked.uploaded_metadata,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            owner_device: "other-device".to_string(),
+            next_seq: 5,
+            deleted: false,
+        }],
+        1,
+    );
+    let continued_elsewhere = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| crate::zzed_cloud_sync::continued_elsewhere(&session_id, cx))
+    };
+    assert!(continued_elsewhere(cx));
+
+    connection.set_next_prompt_updates(reply("second reply"));
+    thread
+        .update(cx, |thread, cx| thread.send_raw("second", cx))
+        .await
+        .expect("prompt should succeed");
+    cx.run_until_parked();
+    assert!(!continued_elsewhere(cx));
+    // After the other device's turns, not over them.
+    assert_eq!(state.next_seq(&session_id.0), 6);
+    assert_eq!(state.waiting_jobs(), 3);
+}
+
+#[gpui::test]
+async fn test_cloud_sync_does_nothing_until_configured(cx: &mut TestAppContext) {
+    init_test(cx);
+    let state = cx.update(crate::zzed_cloud_sync::init_for_test);
+    cx.update(crate::zzed_cloud_sync::init);
+    let connection = StubAgentConnection::new();
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("reply".into()),
+    )]);
+    setup_full_size_conversation_and_send(connection, "hello", cx).await;
+    assert_eq!(state.waiting_jobs(), 0);
+}

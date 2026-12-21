@@ -6410,6 +6410,7 @@ mod tests {
                 "zed_actions",
                 "zed_predict_onboarding",
                 "zeta",
+                "zzed",
             ];
             assert_eq!(
                 all_namespaces,

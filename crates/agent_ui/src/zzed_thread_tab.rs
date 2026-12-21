@@ -221,6 +221,13 @@ fn installed_agents(
     agents
 }
 
+/// Whether this device can run `agent` in `project`.
+pub(crate) fn is_agent_installed(agent: &Agent, project: &Entity<Project>, cx: &App) -> bool {
+    installed_agents(project, cx)
+        .iter()
+        .any(|(installed, _, _)| installed == agent)
+}
+
 /// `icon_path` is `None` for Zed Agent and `Some(None)` for an external agent
 /// without an icon of its own.
 fn new_thread_menu_entry(

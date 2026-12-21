@@ -816,6 +816,7 @@ impl ThreadsArchiveView {
         agent: AgentId,
         cx: &mut Context<Self>,
     ) {
+        crate::zzed_cloud_sync::thread_deleted(session_id.as_ref(), cx); // Zzed
         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.delete(thread_id, cx));
 
         let agent = Agent::from(agent);

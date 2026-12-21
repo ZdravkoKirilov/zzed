@@ -5878,6 +5878,7 @@ impl ThreadView {
                     .justify_between()
                     .gap_2()
                     .children(self.zzed_render_subagent_strip(cx)) // Zzed
+                    .children(self.zzed_render_continued_elsewhere(cx)) // Zzed
                     .child(
                         v_flex()
                             .relative()

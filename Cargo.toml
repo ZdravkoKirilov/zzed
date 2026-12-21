@@ -241,6 +241,7 @@ members = [
     "crates/zlog_settings",
     "crates/ztracing",
     "crates/ztracing_macro",
+    "crates/zzed_sync",
 
     #
     # Extensions
@@ -500,6 +501,7 @@ zlog = { path = "crates/zlog" }
 zlog_settings = { path = "crates/zlog_settings" }
 ztracing = { path = "crates/ztracing" }
 ztracing_macro = { path = "crates/ztracing_macro" }
+zzed_sync = { path = "crates/zzed_sync" }
 
 #
 # GPUI crates
@@ -524,6 +526,7 @@ alacritty_terminal = { git = "https://github.com/zed-industries/alacritty", rev 
 any_vec = "0.14"
 anyhow = "1.0.86"
 arc-swap = "1.9.0"
+argon2 = "0.5"
 ashpd = { version = "0.13", default-features = false, features = [
     "async-io",
     "inhibit",
@@ -577,6 +580,7 @@ brush-parser = "0.3"
 bytes = "1.0"
 cargo_metadata = "0.23"
 cargo_toml = "0.21"
+chacha20poly1305 = "0.10"
 chardetng = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 ciborium = "0.2"

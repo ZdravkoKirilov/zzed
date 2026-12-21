@@ -53,6 +53,7 @@ pub struct ThreadItem {
     highlight_positions: Vec<usize>,
     timestamp: SharedString,
     zzed_open_in_tab: bool,
+    zzed_in_cloud: bool,
     notified: bool,
     status: AgentThreadStatus,
     selected: bool,
@@ -88,6 +89,7 @@ impl ThreadItem {
             highlight_positions: Vec::new(),
             timestamp: "".into(),
             zzed_open_in_tab: false,
+            zzed_in_cloud: false,
             notified: false,
             status: AgentThreadStatus::default(),
             selected: false,
@@ -116,6 +118,12 @@ impl ThreadItem {
     /// Zzed: marks a thread that is open as a center tab.
     pub fn open_in_tab(mut self, open_in_tab: bool) -> Self {
         self.zzed_open_in_tab = open_in_tab;
+        self
+    }
+
+    /// Zzed: marks a synced thread that isn't on this device.
+    pub fn in_cloud(mut self, in_cloud: bool) -> Self {
+        self.zzed_in_cloud = in_cloud;
         self
     }
 
@@ -644,6 +652,20 @@ impl RenderOnce for ThreadItem {
                                             .color(Color::Muted),
                                     )
                                     .tooltip(Tooltip::text("Open in a tab")),
+                            )
+                        })
+                        // Zzed
+                        .when(self.zzed_in_cloud, |this| {
+                            this.child(
+                                div()
+                                    .id("in-cloud")
+                                    .flex_shrink_0()
+                                    .child(
+                                        Icon::new(IconName::CloudDownload)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                    .tooltip(Tooltip::text("Synced from another device")),
                             )
                         }),
                 )

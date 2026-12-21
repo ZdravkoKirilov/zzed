@@ -6,6 +6,7 @@
 //! oldest turns first.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use agent_client_protocol::v2::schema as acp_v2;
 use collections::HashMap;
@@ -103,6 +104,44 @@ impl AcpThread {
             .ok();
         }
         ZzedForkHandover { transcript, images }
+    }
+
+    /// The entries of each turn: a user message and everything up to the next one.
+    pub fn zzed_turn_ranges(&self) -> Vec<Range<usize>> {
+        let mut starts: Vec<usize> = self
+            .entries
+            .iter()
+            .positions(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+            .collect();
+        // Whatever the agent sent before the first message belongs to that turn.
+        if let Some(first) = starts.first_mut() {
+            *first = 0;
+        }
+        let ends = starts
+            .iter()
+            .skip(1)
+            .copied()
+            .chain([self.entries.len()])
+            .collect::<Vec<_>>();
+        starts
+            .into_iter()
+            .zip(ends)
+            .map(|(start, end)| start..end)
+            .collect()
+    }
+
+    /// One turn as cloud sync uploads it: like a fork handover, with trimmed tool output,
+    /// and without images.
+    pub fn zzed_turn_transcript(&self, turn: Range<usize>, max_bytes: usize, cx: &App) -> String {
+        let entries = self.entries.get(turn).unwrap_or_default();
+        let mut detail = ForkDetail {
+            tool_outputs: fork_tool_outputs(entries, cx),
+            images: Vec::new(),
+        };
+        let text = self
+            .zzed_transcript_turns(entries, Some(&mut detail), cx)
+            .concat();
+        trim_middle(&text, max_bytes)
     }
 
     fn zzed_entries_through(&self, entry_index: usize) -> &[AgentThreadEntry] {

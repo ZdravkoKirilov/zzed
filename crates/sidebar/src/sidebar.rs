@@ -1956,6 +1956,12 @@ impl Sidebar {
                     }
                 }
 
+                // Zzed: sessions synced from other devices.
+                for row in agent_ui::zzed_cloud_sync::cloud_threads(group_key, cx) {
+                    let workspace = resolve_workspace(row.folder_paths());
+                    threads.push(make_thread_entry(row, workspace));
+                }
+
                 // Zzed: only the current checkout's threads, unless "show all" is on,
                 // and never ephemeral tab threads.
                 threads.retain(|thread| {
@@ -3740,6 +3746,11 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Zzed
+        if matches!(target, RenameTarget::Thread(id) if agent_ui::zzed_cloud_sync::is_cloud_only_id(id, cx))
+        {
+            return;
+        }
         if self.rename_target == Some(target) {
             self.rename_editor.update(cx, |editor, cx| {
                 editor.select_all(&editor::actions::SelectAll, window, cx);
@@ -4368,6 +4379,10 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Zzed: a synced session that can't be loaded here opens as a transcript.
+        if agent_ui::zzed_cloud_sync::open_cloud_thread(&metadata, workspace, cx) {
+            return;
+        }
         if self
             .multi_workspace
             .upgrade()
@@ -4411,6 +4426,11 @@ impl Sidebar {
         let Some(multi_workspace) = self.multi_workspace.upgrade() else {
             return;
         };
+        // Zzed: a synced session's transcript needs no project folder.
+        let zzed_workspace = multi_workspace.read(cx).workspace().clone();
+        if agent_ui::zzed_cloud_sync::open_cloud_transcript(&metadata, &zzed_workspace, cx) {
+            return;
+        }
 
         let pending_thread_id = metadata.thread_id;
         // Mark the pending thread activation so rebuild_contents
@@ -5671,6 +5691,10 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Zzed
+        if agent_ui::zzed_cloud_sync::archive_cloud_thread(session_id, cx) {
+            return;
+        }
         let (metadata, thread_entry) = self.thread_to_archive(session_id, cx);
 
         if let (
@@ -6624,6 +6648,8 @@ impl Sidebar {
         let session_id_for_delete = thread.metadata.session_id.clone();
         let focus_handle = self.focus_handle.clone();
         let rename_title_editor = is_renaming.then(|| self.render_rename_title_editor(cx));
+        // Zzed: a cloud-only session has nothing local to rename or archive.
+        let zzed_in_cloud = agent_ui::zzed_cloud_sync::is_cloud_only(&thread.metadata, cx);
 
         let id = SharedString::from(format!("thread-entry-{}", ix));
 
@@ -6666,6 +6692,7 @@ impl Sidebar {
             })
             .worktrees(worktrees)
             .timestamp(timestamp)
+            .in_cloud(zzed_in_cloud) // Zzed
             .open_in_tab(agent_ui::zzed_thread_tab::is_open_in_tab(
                 thread.metadata.thread_id,
                 cx,
@@ -6693,7 +6720,7 @@ impl Sidebar {
             .when_some(rename_title_editor, |this, title_editor| {
                 this.is_truncated(false).title_slot(title_editor)
             })
-            .when(is_hovered && !is_renaming, |this| {
+            .when(is_hovered && !is_renaming && !zzed_in_cloud, |this| {
                 let rename_button = IconButton::new(("rename-thread", ix), IconName::Pencil)
                     .hover_background(button_hover_bg)
                     .active_background(button_active_bg)
@@ -6831,6 +6858,15 @@ impl Sidebar {
         };
 
         let context_menu_id = SharedString::from(format!("thread-context-menu-{}", ix));
+        // Zzed
+        if zzed_in_cloud {
+            return agent_ui::zzed_cloud_sync::cloud_thread_menu(
+                context_menu_id,
+                thread_item,
+                &thread.metadata,
+                self.active_workspace(cx),
+            );
+        }
         let sidebar = cx.weak_entity();
 
         let active_workspace = self.active_workspace(cx);

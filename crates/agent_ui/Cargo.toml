@@ -102,6 +102,7 @@ text.workspace = true
 theme.workspace = true
 theme_settings.workspace = true
 ui.workspace = true
+ui_input.workspace = true
 unicode-script.workspace = true
 unicode-segmentation.workspace = true
 url.workspace = true
@@ -113,6 +114,7 @@ git_ui.workspace = true
 git_ui_core.workspace = true
 zed_actions.workspace = true
 zed_credentials_provider.workspace = true
+zzed_sync.workspace = true
 image.workspace = true
 
 [dev-dependencies]

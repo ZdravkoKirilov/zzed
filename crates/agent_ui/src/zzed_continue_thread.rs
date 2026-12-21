@@ -223,6 +223,16 @@ pub fn extend_menu_with_continue(
     })
 }
 
+/// The "Continue in New Chat…" dialog for a thread that isn't open here.
+pub(crate) fn open_continue_dialog(
+    workspace: WeakEntity<Workspace>,
+    source: ContinueSource,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    zzed_continue_dialog::open(workspace, source, None, Place::Panel, window, cx);
+}
+
 /// The transcript is ready at once for an open thread; a thread that isn't
 /// open is loaded first. With a handoff model, the new thread opens at once
 /// with a progress note in its editor, replaced by the summary when it's done.
