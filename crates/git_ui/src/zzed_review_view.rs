@@ -1,5 +1,5 @@
 //! Zzed: the review bar above the uncommitted, staged, unstaged and branch
-//! diffs (viewed progress, "No tests", a file picker, the chosen order, the
+//! diffs, a commit and an agent's edits (viewed progress, "No tests", a file picker, the chosen order, the
 //! linked pull request, chapters), and the entry points agents use to show the
 //! user chosen files in a chosen order.
 
@@ -27,6 +27,8 @@ use crate::diff_multibuffer::{DiffMultibuffer, GitHubLink, ReviewChapter, is_tes
 use crate::project_diff::ProjectDiff;
 use crate::staged_diff::StagedDiff;
 use crate::unstaged_diff::UnstagedDiff;
+use crate::zzed_file_filter::{FileChapter, ZzedFileFilter, ZzedFileFilterKind, filter_for_editor};
+use editor::SplittableEditor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZzedReviewDiffKind {
@@ -38,6 +40,10 @@ pub enum ZzedReviewDiffKind {
     Staged,
     /// Changes not staged yet, against the index.
     Unstaged,
+    /// The commit open in a commit view.
+    Commit,
+    /// The edits an agent made in one chat, open in its edits view.
+    AgentEdits,
 }
 
 /// Puts `prompt` in the composer of the agent thread used last, without
@@ -80,6 +86,8 @@ impl ZzedReviewDiffKind {
             Self::Branch => "branch",
             Self::Staged => "staged",
             Self::Unstaged => "unstaged",
+            Self::Commit => "commit",
+            Self::AgentEdits => "agent_edits",
         }
     }
 
@@ -89,6 +97,8 @@ impl ZzedReviewDiffKind {
             Self::Branch => "branch's changes",
             Self::Staged => "staged changes",
             Self::Unstaged => "unstaged changes",
+            Self::Commit => "commit's changes",
+            Self::AgentEdits => "agent's edits",
         }
     }
 }
@@ -162,6 +172,115 @@ fn status_name(status: FileStatus) -> &'static str {
     }
 }
 
+/// What a review bar works on: a git diff view's `DiffMultibuffer`, or the
+/// file filter of a view that builds its own excerpts.
+#[derive(Clone, PartialEq)]
+enum ReviewSource {
+    Diff(Entity<DiffMultibuffer>),
+    Files(Entity<ZzedFileFilter>),
+}
+
+/// A chapter as the review bar shows it.
+#[derive(Clone)]
+struct ChapterLine {
+    title: String,
+    note: Option<String>,
+}
+
+impl ReviewSource {
+    fn chapters(&self, cx: &App) -> Vec<ChapterLine> {
+        match self {
+            Self::Diff(diff) => diff
+                .read(cx)
+                .zzed_review()
+                .chapters()
+                .iter()
+                .map(|chapter| ChapterLine {
+                    title: chapter.title.clone(),
+                    note: chapter.note.clone(),
+                })
+                .collect(),
+            Self::Files(filter) => filter
+                .read(cx)
+                .chapters()
+                .iter()
+                .map(|chapter| ChapterLine {
+                    title: chapter.title.clone(),
+                    note: chapter.note.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn active_chapter(&self, cx: &App) -> Option<usize> {
+        match self {
+            Self::Diff(diff) => diff.read(cx).zzed_review().active_chapter(),
+            Self::Files(filter) => filter.read(cx).active_chapter(),
+        }
+    }
+
+    fn changed_since_chapters(&self, cx: &App) -> Vec<String> {
+        match self {
+            Self::Diff(diff) => diff
+                .read(cx)
+                .zzed_changed_since_chapters(cx)
+                .iter()
+                .map(|path| path.as_unix_str().to_string())
+                .collect(),
+            Self::Files(filter) => filter
+                .read(cx)
+                .changed_since_chapters()
+                .iter()
+                .map(|path| path.as_unix_str().to_string())
+                .collect(),
+        }
+    }
+
+    fn show_chapter(&self, index: usize, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Diff(diff) => {
+                diff.update(cx, |diff, cx| diff.zzed_show_chapter(index, window, cx))
+            }
+            Self::Files(filter) => filter.update(cx, |filter, cx| filter.show_chapter(index, cx)),
+        }
+    }
+
+    fn observe(&self, cx: &mut Context<ZzedReviewToolbar>) -> Subscription {
+        match self {
+            Self::Diff(diff) => cx.observe(diff, |_, _, cx| cx.notify()),
+            Self::Files(filter) => cx.observe(filter, |_, _, cx| cx.notify()),
+        }
+    }
+}
+
+fn source_of_item(item: &dyn ItemHandle, cx: &App) -> Option<(ZzedReviewDiffKind, ReviewSource)> {
+    if let Some((kind, diff)) = diff_of_item(item, cx) {
+        return Some((kind, ReviewSource::Diff(diff)));
+    }
+    let editor = item.act_as::<SplittableEditor>(cx)?;
+    let filter = filter_for_editor(&editor, cx)?;
+    let kind = match filter.read(cx).kind() {
+        ZzedFileFilterKind::Commit { .. } => ZzedReviewDiffKind::Commit,
+        ZzedFileFilterKind::AgentEdits => ZzedReviewDiffKind::AgentEdits,
+    };
+    Some((kind, ReviewSource::Files(filter)))
+}
+
+/// The review view open in `workspace`: of `kind` if given, the active one
+/// first.
+fn review_source(
+    workspace: &Workspace,
+    kind: Option<ZzedReviewDiffKind>,
+    cx: &App,
+) -> Option<(ZzedReviewDiffKind, ReviewSource)> {
+    workspace
+        .active_item(cx)
+        .into_iter()
+        .chain(workspace.items(cx).map(|item| item.boxed_clone()))
+        .filter_map(|item| source_of_item(item.as_ref(), cx))
+        .find(|(found, _)| kind.is_none_or(|kind| kind == *found))
+}
+
 fn diff_of_item(
     item: &dyn ItemHandle,
     cx: &App,
@@ -213,8 +332,30 @@ pub fn zzed_open_review(
     kind: Option<ZzedReviewDiffKind>,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> Result<()> {
     workspace.update(cx, |workspace, cx| {
+        if let Some((_, source @ ReviewSource::Files(_))) = review_source(workspace, kind, cx) {
+            let item = workspace
+                .items(cx)
+                .find(|item| {
+                    source_of_item(item.as_ref(), cx)
+                        .is_some_and(|(_, candidate)| candidate == source)
+                })
+                .map(|item| item.boxed_clone());
+            if let Some(item) = item {
+                workspace.activate_item(item.as_ref(), true, false, window, cx);
+            }
+            return Ok(());
+        }
+        if let Some(kind @ (ZzedReviewDiffKind::Commit | ZzedReviewDiffKind::AgentEdits)) = kind {
+            bail!(
+                "No {} view is open: the user has to open it first",
+                match kind {
+                    ZzedReviewDiffKind::Commit => "commit",
+                    _ => "agent edits",
+                }
+            );
+        }
         let kind = kind
             .or_else(|| review_diff(workspace, None, cx).map(|(kind, _)| kind))
             .unwrap_or_else(|| {
@@ -238,7 +379,7 @@ pub fn zzed_open_review(
                 .map(|item| item.boxed_clone());
             if let Some(item) = item {
                 workspace.activate_item(item.as_ref(), true, false, window, cx);
-                return;
+                return Ok(());
             }
         }
         match kind {
@@ -246,8 +387,10 @@ pub fn zzed_open_review(
             ZzedReviewDiffKind::Branch => BranchDiff::deploy_branch_diff(workspace, window, cx),
             ZzedReviewDiffKind::Staged => StagedDiff::deploy_at(workspace, None, window, cx),
             ZzedReviewDiffKind::Unstaged => UnstagedDiff::deploy_at(workspace, None, window, cx),
+            ZzedReviewDiffKind::Commit | ZzedReviewDiffKind::AgentEdits => {}
         }
-    });
+        Ok(())
+    })
 }
 
 /// The review state, once the diff of `kind` (or any) has loaded its files.
@@ -256,7 +399,11 @@ pub fn zzed_review_snapshot(
     kind: Option<ZzedReviewDiffKind>,
     cx: &App,
 ) -> Option<ZzedReviewSnapshot> {
-    let (kind, diff) = review_diff(workspace.read(cx), kind, cx)?;
+    let (kind, source) = review_source(workspace.read(cx), kind, cx)?;
+    let diff = match source {
+        ReviewSource::Diff(diff) => diff,
+        ReviewSource::Files(filter) => return Some(files_snapshot(kind, filter.read(cx))),
+    };
     let diff = diff.read(cx);
     if !diff.zzed_is_loaded(cx) {
         return None;
@@ -316,6 +463,51 @@ pub fn zzed_review_snapshot(
     })
 }
 
+fn files_snapshot(kind: ZzedReviewDiffKind, filter: &ZzedFileFilter) -> ZzedReviewSnapshot {
+    let shown = filter.shown_files();
+    ZzedReviewSnapshot {
+        diff: kind.name(),
+        hide_tests: filter.hide_tests(),
+        chosen_files: filter.has_chosen_files(),
+        chosen_order: filter.has_chosen_order(),
+        shown: shown
+            .iter()
+            .map(|path| path.as_unix_str().to_string())
+            .collect(),
+        files: filter
+            .files()
+            .map(|path| ZzedReviewFile {
+                path: path.as_unix_str().to_string(),
+                status: "changed",
+                is_test: is_test_path(path),
+                viewed: false,
+                shown: shown.contains(path),
+            })
+            .collect(),
+        pull_request: None,
+        chapters: filter
+            .chapters()
+            .iter()
+            .map(|chapter| ZzedReviewChapter {
+                title: chapter.title.clone(),
+                note: chapter.note.clone(),
+                files: chapter
+                    .files
+                    .iter()
+                    .map(|path| path.as_unix_str().to_string())
+                    .collect(),
+            })
+            .collect(),
+        active_chapter: filter.active_chapter().map(|index| index + 1),
+        changed_since_chapters: filter
+            .changed_since_chapters()
+            .iter()
+            .map(|path| path.as_unix_str().to_string())
+            .collect(),
+        pointing_at: None,
+    }
+}
+
 /// Shows only `files` (repository-relative or absolute paths), in their
 /// order, or every file when `files` is `None`. Returns the paths that aren't
 /// in the diff.
@@ -327,8 +519,24 @@ pub fn zzed_apply_review(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<Vec<String>> {
-    let Some((_, diff)) = review_diff(workspace.read(cx), kind, cx) else {
-        bail!("No diff is open");
+    let diff = match review_source(workspace.read(cx), kind, cx) {
+        Some((_, ReviewSource::Diff(diff))) => diff,
+        Some((_, ReviewSource::Files(filter))) => {
+            let mut unknown = Vec::new();
+            let chosen = files.map(|files| {
+                let (chosen, missing) = filter.read(cx).resolve_paths(files);
+                unknown = missing;
+                chosen
+            });
+            filter.update(cx, |filter, cx| {
+                if let Some(hide_tests) = hide_tests.or(chosen.as_ref().map(|_| false)) {
+                    filter.set_hide_tests(hide_tests, cx);
+                }
+                filter.set_files(chosen, true, cx);
+            });
+            return Ok(unknown);
+        }
+        None => bail!("No diff is open"),
     };
     let mut unknown = Vec::new();
     let chosen = files.map(|files| {
@@ -350,8 +558,11 @@ fn open_diff(
     kind: Option<ZzedReviewDiffKind>,
     cx: &App,
 ) -> Result<Entity<DiffMultibuffer>> {
-    match review_diff(workspace.read(cx), kind, cx) {
-        Some((_, diff)) => Ok(diff),
+    match review_source(workspace.read(cx), kind, cx) {
+        Some((_, ReviewSource::Diff(diff))) => Ok(diff),
+        Some((kind, ReviewSource::Files(_))) => {
+            bail!("The {} view can't do this", kind.name())
+        }
         None => bail!("No diff is open"),
     }
 }
@@ -404,6 +615,27 @@ pub fn zzed_set_review_chapters(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<Vec<String>> {
+    if let Some((_, ReviewSource::Files(filter))) = review_source(workspace.read(cx), kind, cx) {
+        let mut unknown = Vec::new();
+        let chapters = chapters
+            .into_iter()
+            .map(|chapter| {
+                let (files, missing) = filter.read(cx).resolve_paths(chapter.files);
+                unknown.extend(missing);
+                FileChapter {
+                    title: chapter.title,
+                    note: chapter.note.filter(|note| !note.trim().is_empty()),
+                    files,
+                }
+            })
+            .collect::<Vec<_>>();
+        if chapters.iter().all(|chapter| chapter.files.is_empty()) {
+            bail!("None of the chapters' files are in the view: {unknown:?}");
+        }
+        let show = show.unwrap_or(1).checked_sub(1);
+        filter.update(cx, |filter, cx| filter.set_chapters(chapters, show, cx));
+        return Ok(unknown);
+    }
     let diff = open_diff(workspace, kind, cx)?;
     let mut unknown = Vec::new();
     let chapters = chapters
@@ -436,8 +668,10 @@ pub fn zzed_show_review_chapter(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
-    let diff = open_diff(workspace, kind, cx)?;
-    let chapters = diff.read(cx).zzed_review().chapters();
+    let Some((_, source)) = review_source(workspace.read(cx), kind, cx) else {
+        bail!("No diff is open");
+    };
+    let chapters = source.chapters(cx);
     if chapters.is_empty() {
         bail!("The review has no chapters yet: set them with set_review_chapters");
     }
@@ -457,7 +691,7 @@ pub fn zzed_show_review_chapter(
             .collect::<Vec<_>>();
         bail!("No such chapter. The chapters are: {}", titles.join(", "));
     };
-    diff.update(cx, |diff, cx| diff.zzed_show_chapter(index, window, cx));
+    source.show_chapter(index, window, cx);
     Ok(())
 }
 
@@ -515,7 +749,7 @@ pub fn zzed_clear_review_code(
 }
 
 pub struct ZzedReviewToolbar {
-    diff: Option<Entity<DiffMultibuffer>>,
+    source: Option<ReviewSource>,
     kind: ZzedReviewDiffKind,
     /// The thread the user picked for this bar's prompts, by its key.
     pinned_thread: Option<SharedString>,
@@ -525,9 +759,45 @@ pub struct ZzedReviewToolbar {
 }
 
 impl ZzedReviewToolbar {
+    fn diff(&self) -> Option<&Entity<DiffMultibuffer>> {
+        match &self.source {
+            Some(ReviewSource::Diff(diff)) => Some(diff),
+            _ => None,
+        }
+    }
+
+    /// The open chats, the one the bar's prompts go to, and its key when the
+    /// user picked it.
+    fn thread_target(
+        &self,
+        workspace: Option<Entity<Workspace>>,
+        cx: &App,
+    ) -> (
+        Vec<ZzedAgentThread>,
+        Option<ZzedAgentThread>,
+        Option<String>,
+    ) {
+        let threads = workspace
+            .zip(cx.try_global::<ZzedAgentThreads>())
+            .map(|(workspace, threads)| (threads.0)(&workspace, cx))
+            .unwrap_or_default();
+        let target = self
+            .pinned_thread
+            .as_ref()
+            .and_then(|pinned| threads.iter().find(|thread| &thread.key == pinned))
+            .or_else(|| threads.iter().find(|thread| thread.is_current))
+            .cloned();
+        let thread = self
+            .pinned_thread
+            .clone()
+            .filter(|_| target.as_ref().is_some_and(|target| !target.is_current))
+            .map(|key| key.to_string());
+        (threads, target, thread)
+    }
+
     pub fn new(_: &mut Context<Self>) -> Self {
         Self {
-            diff: None,
+            source: None,
             kind: ZzedReviewDiffKind::Uncommitted,
             pinned_thread: None,
             _observation: None,
@@ -545,32 +815,27 @@ impl ToolbarItemView for ZzedReviewToolbar {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
-        let diff = active_pane_item.and_then(|item| diff_of_item(item, cx));
-        if let Some((kind, _)) = &diff {
+        let source = active_pane_item.and_then(|item| source_of_item(item, cx));
+        if let Some((kind, _)) = &source {
             self.kind = *kind;
         }
-        self.diff = diff.map(|(_, diff)| diff);
+        self.source = source.map(|(_, source)| source);
         self._project_subscription = self
-            .diff
-            .as_ref()
+            .diff()
             .and_then(|diff| diff.read(cx).zzed_project(cx))
             .map(|project| {
                 cx.subscribe(&project, |this, _, event, cx| {
                     let has_chapters = this
-                        .diff
-                        .as_ref()
+                        .diff()
                         .is_some_and(|diff| !diff.read(cx).zzed_review().chapters().is_empty());
                     if has_chapters && matches!(event, project::Event::WorktreeUpdatedEntries(..)) {
                         cx.notify();
                     }
                 })
             });
-        self._observation = self
-            .diff
-            .as_ref()
-            .map(|diff| cx.observe(diff, |_, _, cx| cx.notify()));
+        self._observation = self.source.clone().map(|source| source.observe(cx));
         cx.notify();
-        if self.diff.is_some() {
+        if self.source.is_some() {
             ToolbarItemLocation::Secondary
         } else {
             ToolbarItemLocation::Hidden
@@ -580,8 +845,10 @@ impl ToolbarItemView for ZzedReviewToolbar {
 
 impl Render for ZzedReviewToolbar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(diff) = self.diff.clone() else {
-            return div().into_any_element();
+        let diff = match self.source.clone() {
+            Some(ReviewSource::Diff(diff)) => diff,
+            Some(ReviewSource::Files(filter)) => return self.render_files_bar(filter, cx),
+            None => return div().into_any_element(),
         };
         let review = diff.read(cx).zzed_review();
         let total = review.files().len();
@@ -594,23 +861,7 @@ impl Render for ZzedReviewToolbar {
         let github_error = review.github_error().cloned();
         let has_chapters = !review.chapters().is_empty();
         let kind = self.kind;
-        let threads = diff
-            .read(cx)
-            .zzed_workspace()
-            .zip(cx.try_global::<ZzedAgentThreads>())
-            .map(|(workspace, threads)| (threads.0)(&workspace, cx))
-            .unwrap_or_default();
-        let target = self
-            .pinned_thread
-            .as_ref()
-            .and_then(|pinned| threads.iter().find(|thread| &thread.key == pinned))
-            .or_else(|| threads.iter().find(|thread| thread.is_current))
-            .cloned();
-        let thread = self
-            .pinned_thread
-            .clone()
-            .filter(|_| target.as_ref().is_some_and(|target| !target.is_current))
-            .map(|key| key.to_string());
+        let (threads, target, thread) = self.thread_target(diff.read(cx).zzed_workspace(), cx);
 
         let files_label = if shown == total {
             format!("All {total} files")
@@ -712,10 +963,15 @@ impl Render for ZzedReviewToolbar {
                 )
             })
             .when(shown > 0, |this| {
+                let shown_files = review
+                    .shown_files()
+                    .iter()
+                    .map(|path| path.as_unix_str().to_string())
+                    .collect::<Vec<_>>();
                 let scope = explain_scope(
                     kind,
-                    &review.shown_files(),
-                    diff.read(cx).zzed_merge_base_ref(cx),
+                    &shown_files,
+                    explain_command(kind, &shown_files, diff.read(cx).zzed_merge_base_ref(cx)),
                 );
                 this.child(render_explain_button(
                     shown,
@@ -744,27 +1000,158 @@ impl Render for ZzedReviewToolbar {
             .w_full()
             .gap_1()
             .child(top_row)
-            .children(render_story_row(&diff, kind, thread, cx))
+            .children(render_story_row(
+                &ReviewSource::Diff(diff),
+                kind,
+                thread,
+                cx,
+            ))
+            .into_any_element()
+    }
+}
+
+impl ZzedReviewToolbar {
+    /// The bar of a view with a file filter: no viewed marks, GitHub or file
+    /// picker, since those need a git diff behind them.
+    fn render_files_bar(
+        &self,
+        filter: Entity<ZzedFileFilter>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let kind = self.kind;
+        let (total, shown_files, hide_tests, has_chosen_files, has_chosen_order, has_chapters) = {
+            let filter = filter.read(cx);
+            (
+                filter.files().count(),
+                filter
+                    .shown_files()
+                    .iter()
+                    .map(|path| path.as_unix_str().to_string())
+                    .collect::<Vec<_>>(),
+                filter.hide_tests(),
+                filter.has_chosen_files(),
+                filter.has_chosen_order(),
+                !filter.chapters().is_empty(),
+            )
+        };
+        let shown = shown_files.len();
+        let (threads, target, thread) = self.thread_target(filter.read(cx).workspace(cx), cx);
+        let files_label = if shown == total {
+            format!("All {total} files")
+        } else {
+            format!("{shown} of {total} files")
+        };
+        let base_ref = match filter.read(cx).kind() {
+            ZzedFileFilterKind::Commit { sha } => Some(sha.clone()),
+            ZzedFileFilterKind::AgentEdits => None,
+        };
+        let weak_filter = filter.downgrade();
+        let top_row = h_flex()
+            .w_full()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                Label::new(files_label)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(Divider::vertical())
+            .child(
+                Checkbox::new("zzed-review-hide-tests", hide_tests.into())
+                    .label("No tests")
+                    .label_size(LabelSize::Small)
+                    .on_click({
+                        let weak_filter = weak_filter.clone();
+                        move |state, _, cx| {
+                            let hide_tests = state.selected();
+                            weak_filter
+                                .update(cx, |filter, cx| filter.set_hide_tests(hide_tests, cx))
+                                .log_err();
+                        }
+                    }),
+            )
+            .when(has_chosen_files || has_chosen_order, |this| {
+                this.child(
+                    Button::new("zzed-review-show-all", "Show all")
+                        .label_size(LabelSize::Small)
+                        .tooltip(Tooltip::text("Show every file, in the view's own order"))
+                        .on_click({
+                            let weak_filter = weak_filter.clone();
+                            move |_, _, cx| {
+                                weak_filter
+                                    .update(cx, |filter, cx| filter.set_files(None, false, cx))
+                                    .log_err();
+                            }
+                        }),
+                )
+            })
+            .when(!has_chapters && total > 0, |this| {
+                this.child(
+                    Button::new("zzed-review-build-chapters", "Build chapters")
+                        .label_size(LabelSize::Small)
+                        .start_icon(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall))
+                        .tooltip(Tooltip::text(
+                            "Ask the agent to split these changes into chapters. \
+                             The prompt waits in its message box for you to send.",
+                        ))
+                        .on_click({
+                            let thread = thread.clone();
+                            move |_, window, cx| {
+                                ask_agent(build_chapters_prompt(kind), thread.clone(), window, cx)
+                            }
+                        }),
+                )
+            })
+            .when(shown > 0, |this| {
+                let command = explain_command(kind, &shown_files, base_ref);
+                let scope = explain_scope(kind, &shown_files, command);
+                this.child(render_explain_button(
+                    shown,
+                    scope,
+                    thread.clone(),
+                    target.as_ref().map(|target| target.title.clone()),
+                    cx,
+                ))
+            })
+            .child(render_thread_target(
+                target,
+                threads,
+                cx.entity().downgrade(),
+            ));
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(top_row)
+            .children(render_story_row(
+                &ReviewSource::Files(filter),
+                kind,
+                thread,
+                cx,
+            ))
             .into_any_element()
     }
 }
 
 /// The agent's chapters and the code it's pointing at, when there are any.
 fn render_story_row(
-    diff: &Entity<DiffMultibuffer>,
+    source: &ReviewSource,
     kind: ZzedReviewDiffKind,
     thread: Option<String>,
     cx: &App,
 ) -> Option<AnyElement> {
-    let changed_since_chapters = diff.read(cx).zzed_changed_since_chapters(cx);
-    let review = diff.read(cx).zzed_review();
-    let chapters = review.chapters().to_vec();
-    let active = review.active_chapter();
-    let focus = review.focus().cloned();
+    let changed_since_chapters = source.changed_since_chapters(cx);
+    let chapters = source.chapters(cx);
+    let active = source.active_chapter(cx);
+    let (focus, weak_diff) = match source {
+        ReviewSource::Diff(diff) => (
+            diff.read(cx).zzed_review().focus().cloned(),
+            Some(diff.downgrade()),
+        ),
+        ReviewSource::Files(_) => (None, None),
+    };
     if chapters.is_empty() && focus.is_none() {
         return None;
     }
-    let weak_diff = diff.downgrade();
     let mut row = h_flex().w_full().gap_2();
 
     if !chapters.is_empty() {
@@ -780,12 +1167,10 @@ fn render_story_row(
             None => Some(0),
         };
         let show_chapter = |index: Option<usize>| {
-            let weak_diff = weak_diff.clone();
+            let source = source.clone();
             move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
                 if let Some(index) = index {
-                    weak_diff
-                        .update(cx, |diff, cx| diff.zzed_show_chapter(index, window, cx))
-                        .log_err();
+                    source.show_chapter(index, window, cx);
                 }
             }
         };
@@ -798,7 +1183,7 @@ fn render_story_row(
                     .on_click(show_chapter(previous)),
             )
             .child({
-                let weak_diff = weak_diff.clone();
+                let source = source.clone();
                 let chapters = chapters.clone();
                 PopoverMenu::new("zzed-review-chapters")
                     .trigger(
@@ -807,23 +1192,17 @@ fn render_story_row(
                             .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
                     )
                     .menu(move |window, cx| {
-                        let weak_diff = weak_diff.clone();
+                        let source = source.clone();
                         let chapters = chapters.clone();
                         Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
                             for (index, chapter) in chapters.iter().enumerate() {
-                                let weak_diff = weak_diff.clone();
+                                let source = source.clone();
                                 menu = menu.toggleable_entry(
                                     format!("{}. {}", index + 1, chapter.title),
                                     active == Some(index),
                                     IconPosition::Start,
                                     None,
-                                    move |window, cx| {
-                                        weak_diff
-                                            .update(cx, |diff, cx| {
-                                                diff.zzed_show_chapter(index, window, cx)
-                                            })
-                                            .log_err();
-                                    },
+                                    move |window, cx| source.show_chapter(index, window, cx),
                                 );
                             }
                             menu
@@ -895,7 +1274,7 @@ fn render_story_row(
             );
     }
 
-    if let Some(focus) = focus {
+    if let Some((focus, weak_diff)) = focus.zip(weak_diff) {
         let lines = if focus.rows.start() == focus.rows.end() {
             format!("{}:{}", focus.path.as_unix_str(), focus.rows.start() + 1)
         } else {
@@ -939,26 +1318,38 @@ fn render_story_row(
     Some(row.into_any_element())
 }
 
-/// What "Explain" covers in a diff view: the files it shows, so filters and
-/// the open chapter narrow it.
-fn explain_scope(kind: ZzedReviewDiffKind, files: &[RepoPath], base_ref: Option<String>) -> String {
-    let paths = files
-        .iter()
-        .map(|path| path.as_unix_str().to_string())
-        .collect::<Vec<_>>();
+fn explain_command(
+    kind: ZzedReviewDiffKind,
+    paths: &[String],
+    base_ref: Option<String>,
+) -> Option<String> {
     let quoted = paths
         .iter()
         .map(|path| format!("'{path}'"))
         .collect::<Vec<_>>()
         .join(" ");
-    let command = match kind {
-        ZzedReviewDiffKind::Uncommitted => format!("git diff HEAD -- {quoted}"),
-        ZzedReviewDiffKind::Staged => format!("git diff --cached -- {quoted}"),
-        ZzedReviewDiffKind::Unstaged => format!("git diff -- {quoted}"),
-        ZzedReviewDiffKind::Branch => format!(
+    match kind {
+        ZzedReviewDiffKind::Uncommitted => Some(format!("git diff HEAD -- {quoted}")),
+        ZzedReviewDiffKind::Staged => Some(format!("git diff --cached -- {quoted}")),
+        ZzedReviewDiffKind::Unstaged => Some(format!("git diff -- {quoted}")),
+        ZzedReviewDiffKind::Branch => Some(format!(
             "git diff $(git merge-base {} HEAD) -- {quoted}",
             base_ref.as_deref().unwrap_or("origin/HEAD")
-        ),
+        )),
+        ZzedReviewDiffKind::Commit => base_ref.map(|sha| format!("git show {sha} -- {quoted}")),
+        ZzedReviewDiffKind::AgentEdits => None,
+    }
+}
+
+/// What "Explain" covers in a diff view: the files it shows, so filters and
+/// the open chapter narrow it.
+fn explain_scope(kind: ZzedReviewDiffKind, paths: &[String], command: Option<String>) -> String {
+    let how = match (kind, command) {
+        (_, Some(command)) => format!("\n\nSee them with `{command}`."),
+        (ZzedReviewDiffKind::AgentEdits, None) => {
+            "\n\nThese are the edits you made in this chat.".to_string()
+        }
+        _ => String::new(),
     };
     let untracked = match kind {
         ZzedReviewDiffKind::Uncommitted | ZzedReviewDiffKind::Unstaged => {
@@ -967,7 +1358,7 @@ fn explain_scope(kind: ZzedReviewDiffKind, files: &[RepoPath], base_ref: Option<
         _ => "",
     };
     format!(
-        "Explain the {} in {}:\n{}\n\nSee them with `{command}`.{untracked}",
+        "Explain the {} in {}:\n{}{how}{untracked}",
         kind.description(),
         if paths.len() == 1 {
             "this file"
@@ -1168,12 +1559,12 @@ fn build_chapters_prompt(kind: ZzedReviewDiffKind) -> String {
     )
 }
 
-fn redo_chapters_prompt(kind: ZzedReviewDiffKind, changed: &[RepoPath]) -> String {
+fn redo_chapters_prompt(kind: ZzedReviewDiffKind, changed: &[String]) -> String {
     const LISTED: usize = 20;
     let mut files = changed
         .iter()
         .take(LISTED)
-        .map(|path| format!("- {}", path.as_unix_str()))
+        .map(|path| format!("- {path}"))
         .collect::<Vec<_>>();
     if changed.len() > LISTED {
         files.push(format!("- and {} more", changed.len() - LISTED));
@@ -1430,7 +1821,6 @@ impl PickerDelegate for ReviewFilesDelegate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use git::repository::repo_path;
     use gpui::{TestAppContext, VisualTestContext};
     use project::{FakeFs, Project};
     use serde_json::json;
@@ -1520,6 +1910,7 @@ mod tests {
                 window,
                 cx,
             )
+            .unwrap()
         });
         cx.run_until_parked();
         let everything = vec![
@@ -1588,6 +1979,7 @@ mod tests {
                 window,
                 cx,
             )
+            .unwrap()
         });
         cx.run_until_parked();
         assert!(is_viewed(&workspace, "src/api.rs", cx));
@@ -1644,6 +2036,7 @@ mod tests {
                 window,
                 cx,
             )
+            .unwrap()
         });
         cx.run_until_parked();
 
@@ -1775,16 +2168,20 @@ mod tests {
 
     #[test]
     fn explain_scope_names_the_files_and_how_to_see_them() {
-        let files = vec![repo_path("src/api.rs"), repo_path("src/ui.rs")];
-        let scope = explain_scope(ZzedReviewDiffKind::Branch, &files, Some("main".into()));
+        let files = vec!["src/api.rs".to_string(), "src/ui.rs".to_string()];
+        let command = explain_command(ZzedReviewDiffKind::Branch, &files, Some("main".into()));
+        let scope = explain_scope(ZzedReviewDiffKind::Branch, &files, command);
         assert!(scope.starts_with(
             "Explain the branch's changes in these files:\n- src/api.rs\n- src/ui.rs"
         ));
         assert!(
             scope.contains("`git diff $(git merge-base main HEAD) -- 'src/api.rs' 'src/ui.rs'`")
         );
-        let scope = explain_scope(ZzedReviewDiffKind::Staged, &files[..1], None);
+        let command = explain_command(ZzedReviewDiffKind::Staged, &files[..1], None);
+        let scope = explain_scope(ZzedReviewDiffKind::Staged, &files[..1], command);
         assert!(scope.starts_with("Explain the staged changes in this file:"));
         assert!(!scope.contains("track"));
+        let scope = explain_scope(ZzedReviewDiffKind::AgentEdits, &files[..1], None);
+        assert!(scope.ends_with("These are the edits you made in this chat."));
     }
 }

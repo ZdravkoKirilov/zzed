@@ -178,6 +178,8 @@ impl AgentDiffPane {
                 .map(|diff_hunk| diff_hunk.buffer_range.to_point(&snapshot))
                 .collect::<Vec<_>>();
 
+            // Zzed: the review bar's file filter decides whether and where it shows.
+            let Some(path_key) = git_ui::zzed_file_filter::admit(&self.editor, git_ui::zzed_file_filter::ZzedFileFilterKind::AgentEdits, None, path_key, &buffer, &diff_handle, &diff_hunk_ranges, cx) else { continue };
             let was_empty = self.multibuffer.read(cx).is_empty();
             let is_excerpt_newly_added = self.editor.update(cx, |editor, cx| {
                 editor.update_excerpts_for_path(
@@ -219,6 +221,8 @@ impl AgentDiffPane {
             });
         }
 
+        let removed = buffers_to_delete.iter().copied().collect::<Vec<_>>(); // Zzed
+        git_ui::zzed_file_filter::forget_buffers(&self.editor, &removed, cx); // Zzed
         self.editor.update(cx, |editor, cx| {
             for buffer_id in buffers_to_delete {
                 editor.remove_excerpts_for_buffer(buffer_id, cx);
@@ -1872,6 +1876,8 @@ mod tests {
     use std::{path::Path, rc::Rc};
     use util::path;
     use workspace::{MultiWorkspace, PathList};
+
+    mod zzed_tests { include!("zzed_agent_diff_tests.rs"); } // Zzed
 
     #[gpui::test]
     async fn test_multibuffer_agent_diff(cx: &mut TestAppContext) {

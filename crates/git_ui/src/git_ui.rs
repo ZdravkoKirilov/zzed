@@ -64,6 +64,7 @@ pub mod stash_picker;
 pub mod text_diff_view;
 pub mod unstaged_diff;
 mod zzed_github_viewed; // Zzed
+pub mod zzed_file_filter; // Zzed
 pub mod zzed_review_view; // Zzed
 
 pub use blame_ui::GitBlameStatus;

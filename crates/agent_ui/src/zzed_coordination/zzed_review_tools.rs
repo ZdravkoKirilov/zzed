@@ -18,8 +18,10 @@ fn parse_diff_kind(diff: Option<&str>) -> Result<Option<ZzedReviewDiffKind>> {
         Some("branch") => Ok(Some(ZzedReviewDiffKind::Branch)),
         Some("staged") => Ok(Some(ZzedReviewDiffKind::Staged)),
         Some("unstaged") => Ok(Some(ZzedReviewDiffKind::Unstaged)),
+        Some("commit") => Ok(Some(ZzedReviewDiffKind::Commit)),
+        Some("agent_edits") => Ok(Some(ZzedReviewDiffKind::AgentEdits)),
         Some(other) => bail!(
-            "Unknown diff {other:?}: use \"uncommitted\", \"branch\", \"staged\" or \"unstaged\""
+            "Unknown diff {other:?}: use \"uncommitted\", \"branch\", \"staged\", \"unstaged\", \"commit\" or \"agent_edits\""
         ),
     }
 }
@@ -38,7 +40,7 @@ async fn open_review(
     })?;
     window.update(cx, |_, window, cx| {
         zzed_open_review(&workspace, kind, window, cx)
-    })?;
+    })??;
     wait_until(REVIEW_LOAD_TIMEOUT, cx, |cx| {
         zzed_review_snapshot(&workspace, kind, cx)
     })
@@ -47,7 +49,7 @@ async fn open_review(
     Ok((workspace, window))
 }
 
-/// Lists the files changed in the user's diff view (opening it if needed): each file's git status, whether it looks like a test, whether the user has marked it viewed, and whether it is shown right now, plus the shown files in the order the user sees them. `diff` is "uncommitted" (working changes against HEAD), "branch" (everything on the branch against the default branch), "staged" (staged changes against HEAD) or "unstaged" (changes not staged yet); by default the diff already open, else the user's configured one.
+/// Lists the files changed in the user's diff view (opening it if needed): each file's git status, whether it looks like a test, whether the user has marked it viewed, and whether it is shown right now, plus the shown files in the order the user sees them. `diff` is "uncommitted" (working changes against HEAD), "branch" (everything on the branch against the default branch), "staged" (staged changes against HEAD), "unstaged" (changes not staged yet), "commit" (the commit open in a commit view) or "agent_edits" (the edits view of an agent's chat); by default the diff already open, else the user's configured one. The user opens commit and agent edits views themselves; in those, files have no git status or viewed mark, and pointing at code isn't available.
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct ListReviewFilesInput {
     #[serde(default)]

@@ -578,6 +578,8 @@ impl CommitView {
             batch_end = (batch_end + EXCERPT_BATCH_SIZE).min(total);
             let ranges = excerpt_ranges[..batch_end].to_vec();
             commit_view.update_in(cx, |commit_view, window, cx| {
+                // Zzed: the review bar's file filter decides whether and where it shows.
+                let Some(path) = crate::zzed_file_filter::admit_commit_file(&commit_view.editor, &repository, commit_sha, path.clone(), &buffer, &buffer_diff, &ranges, cx) else { return };
                 commit_view.editor.update(cx, |editor, cx| {
                     editor.update_excerpts_for_path(
                         path.clone(),
@@ -1690,6 +1692,8 @@ mod tests {
     use std::path::Path;
     use util::path;
     use workspace::MultiWorkspace;
+
+    mod zzed_tests { include!("zzed_commit_view_tests.rs"); } // Zzed
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
