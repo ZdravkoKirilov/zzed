@@ -30,6 +30,11 @@ Every agent gets built-in tools to work with your other chats. An agent can list
 - **Let an agent guide the review.** Ask an agent to show only the files behind one idea, split the diff into chapters with notes, or point at specific lines.
 - **Image diffs.** Click a changed image in the git panel to see the old and new versions side by side.
 
+### Learning design patterns
+
+- **Notes while you work.** When an agent writes a plan or reviews a diff and spots a design pattern you're learning, it adds a short card to the chat: the situation, what goes wrong without the pattern, and an example in your repository. When a pattern is due for a recall, the card asks you for its name first.
+- **Pattern journal.** The graduation cap in the status bar opens the patterns met in this repository, grouped into due, learning and solid. Click **Discuss in…** to talk one through with an agent. The journal can import the file of the `zk-mentor` or `pattern-mentor` skill. You can turn the notes off there.
+
 ### Git and pull requests
 
 - **Pull request status.** The git panel and the status bar show the branch's GitHub pull request and its CI checks. From there you can merge, turn on auto-merge, update the branch or mark a draft as ready.

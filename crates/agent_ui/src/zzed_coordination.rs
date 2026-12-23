@@ -10,7 +10,8 @@
 //! relay names its session first, so a call knows which thread made it.
 //!
 //! Agents can also steer the user's diff review: list the changed files and
-//! show only some of them, in an order that explains a change.
+//! show only some of them, in an order that explains a change. And they write
+//! notes in the user's pattern journal (`zzed_pattern_journal`).
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -51,6 +52,8 @@ use crate::thread_metadata_store::ThreadMetadataStore;
 use crate::zzed_thread_reference::{thread_reference_link, thread_transcript};
 use crate::{Agent, AgentInitialContent, ConversationView};
 
+#[path = "zzed_coordination/zzed_journal_tools.rs"]
+mod zzed_journal_tools;
 #[path = "zzed_coordination/zzed_review_tools.rs"]
 mod zzed_review_tools;
 
@@ -66,8 +69,9 @@ pub(super) fn init(cx: &mut App) {
     cx.spawn(async move |cx| {
         let mut server = McpServer::new(cx).await?;
         let state = Rc::new(State::default());
-        server.handle_request::<Initialize>(|_: InitializeParams, _| {
-            Task::ready(Ok(InitializeResponse {
+        server.handle_request::<InitializeWithInstructions>(|_: InitializeParams, cx| {
+            let instructions = zzed_journal_tools::instructions(cx);
+            let response = InitializeResponse {
                 protocol_version: ProtocolVersion("2025-06-18".into()),
                 capabilities: ServerCapabilities {
                     experimental: None,
@@ -86,6 +90,10 @@ pub(super) fn init(cx: &mut App) {
                     description: None,
                 },
                 meta: None,
+            };
+            Task::ready(Ok(ResponseWithInstructions {
+                response,
+                instructions,
             }))
         });
         server.add_tool(ListAgentsTool(state.clone()));
@@ -100,6 +108,8 @@ pub(super) fn init(cx: &mut App) {
         server.add_tool(zzed_review_tools::SetReviewChaptersTool(state.clone()));
         server.add_tool(zzed_review_tools::ShowReviewChapterTool(state.clone()));
         server.add_tool(zzed_review_tools::ShowReviewCodeTool(state.clone()));
+        server.add_tool(zzed_journal_tools::JournalTopicsTool(state.clone()));
+        server.add_tool(zzed_journal_tools::JournalNoteTool(state.clone()));
         let socket_path = server.socket_path().to_path_buf();
         let host = SessionServer { socket_path, state };
         cx.update(|cx| {
@@ -109,6 +119,23 @@ pub(super) fn init(cx: &mut App) {
         anyhow::Ok(())
     })
     .detach_and_log_err(cx);
+}
+
+/// `initialize`, answered with the `instructions` upstream's type leaves out.
+struct InitializeWithInstructions;
+
+impl context_server::types::Request for InitializeWithInstructions {
+    type Params = InitializeParams;
+    type Response = ResponseWithInstructions;
+    const METHOD: &'static str = Initialize::METHOD;
+}
+
+#[derive(Serialize, Deserialize)]
+struct ResponseWithInstructions {
+    #[serde(flatten)]
+    response: InitializeResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
 }
 
 #[derive(Default)]

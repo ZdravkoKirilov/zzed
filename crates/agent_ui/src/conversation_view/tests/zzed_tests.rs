@@ -393,3 +393,67 @@ async fn test_cloud_sync_does_nothing_until_configured(cx: &mut TestAppContext) 
     setup_full_size_conversation_and_send(connection, "hello", cx).await;
     assert_eq!(state.waiting_jobs(), 0);
 }
+
+#[gpui::test]
+async fn test_due_pattern_note_asks_for_the_name(cx: &mut TestAppContext) {
+    use crate::zzed_pattern_journal::{
+        EventKind, JournalEvent, NoteOutcome, PatternJournal, Standing,
+    };
+
+    init_test(cx);
+    cx.update(crate::zzed_pattern_journal::init);
+    let journal = cx
+        .update(|cx| PatternJournal::try_global(cx))
+        .expect("the journal was set up");
+    let situation = "a write and a publish that must both happen";
+    let log = |kind, cx: &mut TestAppContext| {
+        let mut event = JournalEvent::new("Transactional outbox", kind, "shop");
+        event.situation = situation.into();
+        journal.update(cx, |journal, cx| journal.log_note(event, cx))
+    };
+    // A reviewer's miss makes it due, so the agent's note becomes a question.
+    let missed = log(EventKind::ReviewerMissed, cx).await;
+    assert_eq!(missed.expect("logged"), NoteOutcome::Shown);
+    let asked = log(EventKind::Seen, cx).await;
+    assert_eq!(asked.expect("logged"), NoteOutcome::Asked);
+
+    let connection = StubAgentConnection::new();
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
+        acp_v1::ToolCall::new("note", "zzed: Journal note")
+            .status(acp_v1::ToolCallStatus::Completed)
+            .raw_input(serde_json::json!({
+                "pattern": "Transactional outbox",
+                "situation": situation,
+                "why_here": "it can be lost",
+                "file": "orders.py",
+                "line": 8,
+            })),
+    )]);
+    let (_conversation_view, cx) =
+        setup_full_size_conversation_and_send(connection, "Write a plan", cx).await;
+    assert!(cx.debug_bounds("zzed-pattern-note").is_some());
+    assert!(cx.debug_bounds("zzed-note-Knew it").is_none());
+
+    let reveal = cx
+        .debug_bounds("zzed-note-reveal")
+        .expect("a due note hides its name");
+    cx.simulate_click(reveal.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let knew_it = cx
+        .debug_bounds("zzed-note-Knew it")
+        .expect("a revealed note asks how it went");
+    cx.simulate_click(knew_it.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("zzed-note-Knew it").is_none());
+    let patterns = journal.read_with(cx, |journal, _| journal.patterns());
+    assert_eq!(patterns.len(), 1);
+    assert_eq!((patterns[0].recalled, patterns[0].missed), (1, 1));
+    assert_eq!(patterns[0].standing, Standing::Learning);
+    let mut again = JournalEvent::new("transactional outbox (relay)", EventKind::Seen, "shop");
+    again.situation = "something else".into();
+    let outcome = journal
+        .update(cx, |journal, cx| journal.log_note(again, cx))
+        .await;
+    assert_eq!(outcome.expect("nothing to log"), NoteOutcome::Resting);
+}

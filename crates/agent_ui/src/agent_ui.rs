@@ -31,6 +31,7 @@ pub mod threads_archive_view;
 mod ui;
 mod unicode_confusables;
 pub mod zzed_cloud_sync;
+pub mod zzed_pattern_journal;
 pub mod zzed_quota;
 mod zzed_quote;
 pub mod zzed_thread_reference;
@@ -689,6 +690,7 @@ pub fn init(
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
     zzed_cloud_sync::init(cx); // Zzed
+    zzed_pattern_journal::init(cx); // Zzed
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(

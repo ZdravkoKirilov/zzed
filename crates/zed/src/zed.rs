@@ -630,6 +630,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
         let zzed_pull_request = cx.new(|_| git_ui::git_panel::zzed_pull_request::ZzedPullRequestStatusItem::new(workspace)); // Zzed
         let zzed_cloud_sync = cx.new(|cx| agent_ui::zzed_cloud_sync::CloudSyncStatusItem::new(workspace, cx)); // Zzed
+        let zzed_pattern_journal = cx.new(|cx| agent_ui::zzed_pattern_journal::PatternJournalStatusItem::new(workspace, cx)); // Zzed
         let zzed_quota = cx.new(agent_ui::zzed_quota::QuotaStatusItem::new); // Zzed
         workspace.status_bar().update(cx, |status_bar, cx| {
             status_bar.add_left_item(search_button, window, cx);
@@ -643,6 +644,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             status_bar.add_left_item(activity_indicator, window, cx);
             status_bar.add_right_item(edit_prediction_ui, window, cx);
             status_bar.add_right_item(zzed_quota, window, cx); // Zzed
+            status_bar.add_right_item(zzed_pattern_journal, window, cx); // Zzed
             status_bar.add_right_item(active_buffer_encoding, window, cx);
             status_bar.add_right_item(active_buffer_language, window, cx);
             status_bar.add_right_item(active_toolchain_language, window, cx);

@@ -3,9 +3,11 @@ mod encrypted_password;
 mod zzed_mcp_bridge;
 #[cfg(unix)]
 mod zzed_mcp_relay;
+mod zzed_pattern_skill;
 pub use zzed_mcp_bridge::zzed_mcp_bridge;
 #[cfg(unix)]
 pub use zzed_mcp_relay::zzed_mcp_relay;
+pub use zzed_pattern_skill::PATTERN_JOURNAL_INSTRUCTIONS;
 
 pub use encrypted_password::{EncryptedPassword, IKnowWhatIAmDoingAndIHaveReadTheDocs};
 

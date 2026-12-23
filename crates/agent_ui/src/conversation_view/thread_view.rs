@@ -10122,7 +10122,14 @@ impl ThreadView {
             .id(container_id)
             .debug_selector(|| format!("tool-call-{}-{}", tool_call.id.0, layout.id_str()))
             .map(|this| {
-                if tool_call.is_subagent() {
+                // Zzed: notes in the pattern journal are cards.
+                if let Some(card) = crate::zzed_pattern_journal::render_note_card(
+                    tool_call,
+                    &self.workspace,
+                    cx,
+                ) {
+                    this.child(card)
+                } else if tool_call.is_subagent() {
                     this.child(
                         self.render_subagent_tool_call(
                             active_session_id,
