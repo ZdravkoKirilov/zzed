@@ -6,6 +6,7 @@ mod terminal_updates;
 mod transport;
 mod v1;
 mod v2;
+mod zzed_mcp;
 mod zzed_quota;
 
 use debug_log::AcpDebugLog;
@@ -16,6 +17,7 @@ pub use terminal_updates::{DecodedTerminalNotification, DecodedTerminalUpdate};
 pub use v1::test_support;
 pub use v1::{AcpConnection, AcpSessionList, GEMINI_TERMINAL_AUTH_METHOD_ID};
 pub use v2::AcpV2Connection;
+pub use zzed_mcp::{McpHelper, McpHelperKind, mcp_helper_kind};
 
 use acp_thread::{
     AcpThread, AuthRequired, ElicitationStore, LoadError, elicitation::ElicitationRequest,
@@ -182,6 +184,7 @@ pub async fn connect(
     default_config_options: HashMap<String, settings::AgentConfigOptionValue>,
     cx: &mut AsyncApp,
 ) -> Result<Rc<dyn acp_thread::AgentConnection>> {
+    cx.update(|cx| zzed_mcp::remember_command(&agent_id, &project, &command.command, cx)); // Zzed
     let negotiation_error = if cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()) {
         match AcpV2Connection::stdio(
             agent_id.clone(),

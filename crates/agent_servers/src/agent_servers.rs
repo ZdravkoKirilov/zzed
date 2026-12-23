@@ -28,6 +28,7 @@ pub use acp::{
     GEMINI_TERMINAL_AUTH_METHOD_ID, ZzedSessionMcpServer, ZzedSessionMcpServerGlobal,
     v2_terminal_client_builder,
 };
+pub use acp::{McpHelper, McpHelperKind, mcp_helper_kind}; // Zzed
 
 pub struct AgentServerDelegate {
     store: Entity<AgentServerStore>,

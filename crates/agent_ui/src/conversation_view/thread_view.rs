@@ -62,6 +62,7 @@ use super::subagent_card::{
 use super::*;
 
 mod zzed_thread_view;
+mod zzed_mcp_indicator; // Zzed
 mod zzed_subagent_strip; // Zzed
 mod zzed_tool_output;
 
@@ -766,6 +767,8 @@ pub struct ThreadView {
     quote_reply: Option<zzed_thread_view::QuoteReply>,
     /// Zzed: long tool outputs the user expanded past their preview.
     zzed_whole_tool_outputs: HashSet<SharedString>,
+    /// Zzed: the MCP servers of this chat's agent.
+    zzed_mcp: Option<zzed_mcp_indicator::ThreadMcp>,
     pub list_state: ListState,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
@@ -1384,6 +1387,7 @@ impl ThreadView {
             last_token_limit_telemetry: None,
             thread_feedback: Default::default(),
             quote_reply: None,
+            zzed_mcp: None,
             zzed_whole_tool_outputs: HashSet::default(),
             expanded_tool_call_raw_inputs: HashSet::default(),
             collapsed_sandbox_authorization_details: HashSet::default(),
@@ -5956,6 +5960,7 @@ impl ThreadView {
                                     .gap_1()
                                     .children(self.render_activity_status_label(cx))
                                     .children(discard_draft_button)
+                                    .children(self.zzed_render_mcp_indicator(cx)) // Zzed
                                     .children(self.render_token_usage(cx))
                                     .children(self.render_thread_only_indicator(cx))
                                     .children(self.profile_selector.clone())
@@ -8391,7 +8396,12 @@ impl ThreadView {
                     .log_err();
                 }
             },
-            move |_elicitation_id, url, _window, cx| cx.open_url(&url),
+            {
+                let project = self.project.clone(); // Zzed
+                move |_elicitation_id, url, _window, cx| {
+                    crate::zzed_mcp_status::open_agent_url(&project, url, cx)
+                }
+            },
             {
                 let view = view.clone();
                 move |elicitation_id, field_name, value, cx| {

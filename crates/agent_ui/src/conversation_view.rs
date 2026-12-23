@@ -3124,7 +3124,15 @@ impl ConversationView {
                     .log_err();
                 }
             },
-            move |_elicitation_id, url, _window, cx| cx.open_url(&url),
+            {
+                let view = view.clone(); // Zzed
+                move |_elicitation_id, url, _window, cx| {
+                    view.update(cx, |this, cx| {
+                        crate::zzed_mcp_status::open_agent_url(&this.project.downgrade(), url, cx)
+                    })
+                    .log_err();
+                }
+            },
             {
                 let view = view.clone();
                 move |elicitation_id, field_name, value, cx| {

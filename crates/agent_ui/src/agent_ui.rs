@@ -31,6 +31,7 @@ pub mod threads_archive_view;
 mod ui;
 mod unicode_confusables;
 pub mod zzed_cloud_sync;
+mod zzed_mcp_status;
 pub mod zzed_pattern_journal;
 pub mod zzed_quota;
 mod zzed_quote;
