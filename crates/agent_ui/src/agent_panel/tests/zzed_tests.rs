@@ -227,3 +227,65 @@ async fn test_zzed_current_thread_title_follows_the_last_focused_thread(cx: &mut
     cx.update(|_, cx| zzed_thread_tab::note_panel_thread_focused(cx));
     assert_eq!(current_title(&cx).as_deref(), Some("Panel thread"));
 }
+
+#[gpui::test]
+async fn test_zzed_review_prompts_go_to_the_chosen_thread(cx: &mut TestAppContext) {
+    let (panel, mut cx) = setup_panel(cx).await;
+    cx.update(|_, cx| zzed_thread_tab::init(cx));
+    let workspace = panel
+        .read_with(&cx, |panel, _| panel.workspace.upgrade())
+        .expect("workspace");
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.add_panel(panel.clone(), window, cx);
+    });
+    let composer_text = |view: &Entity<ConversationView>, cx: &VisualTestContext| {
+        cx.read(|cx| {
+            let thread_view = view.read(cx).active_thread().expect("loaded thread");
+            thread_view.read(cx).message_editor.read(cx).text(cx)
+        })
+    };
+    let ask = |prompt: &str, thread: Option<String>, cx: &mut VisualTestContext| {
+        let action = git_ui::zzed_review_view::ZzedAskAgent {
+            prompt: prompt.to_string(),
+            thread,
+        };
+        workspace.update_in(cx, |workspace, window, cx| {
+            zzed_thread_tab::ask_agent(workspace, &action, window, cx)
+        });
+        cx.run_until_parked();
+    };
+
+    open_thread_with_custom_connection(&panel, StubAgentConnection::new(), &mut cx);
+    let tab_view = panel.read_with(&cx, |panel, _| {
+        panel.active_conversation_view().expect("view").clone()
+    });
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        zzed_thread_tab::open_active_panel_thread_in_tab(workspace, window, cx);
+    });
+    cx.run_until_parked();
+    open_thread_with_custom_connection(&panel, StubAgentConnection::new(), &mut cx);
+    let panel_view = panel.read_with(&cx, |panel, _| {
+        panel.active_conversation_view().expect("view").clone()
+    });
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let tab = workspace.active_item(cx).expect("thread tab");
+        workspace.activate_item(tab.as_ref(), true, true, window, cx);
+    });
+    cx.run_until_parked();
+
+    let threads = cx.read(|cx| zzed_thread_tab::agent_threads(&workspace, cx));
+    assert_eq!(threads.len(), 2);
+    let current = threads
+        .iter()
+        .find(|thread| thread.is_current)
+        .expect("a current thread");
+    assert_ne!(current.key.as_ref(), "panel", "the focused tab is current");
+
+    ask("Build chapters", None, &mut cx);
+    assert_eq!(composer_text(&tab_view, &cx), "Build chapters");
+    assert_eq!(composer_text(&panel_view, &cx), "");
+
+    ask("Next chapter", Some("panel".to_string()), &mut cx);
+    assert_eq!(composer_text(&panel_view, &cx), "Next chapter");
+    assert_eq!(composer_text(&tab_view, &cx), "Build chapters");
+}

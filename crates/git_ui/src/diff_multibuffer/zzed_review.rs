@@ -58,6 +58,15 @@ pub(crate) struct CodeFocus {
 
 pub(crate) enum ZzedCodeFocusHighlight {}
 
+/// What a file of the diff looked like, cheap to read for every file, loaded
+/// or not, so chapters can tell when the diff changed under them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    status: FileStatus,
+    modified: Option<std::time::SystemTime>,
+    size: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ViewedSource {
     Local,
@@ -81,6 +90,8 @@ pub(crate) struct ZzedReview {
     chosen: Option<Vec<RepoPath>>,
     chosen_order: bool,
     chapters: Vec<ReviewChapter>,
+    /// The diff's files when the chapters were set.
+    chapter_stamps: HashMap<RepoPath, FileStamp>,
     active_chapter: Option<usize>,
     focus: Option<CodeFocus>,
     github: GitHubLink,
@@ -592,11 +603,68 @@ impl DiffMultibuffer {
         cx: &mut Context<Self>,
     ) {
         self.zzed_review.chapters = chapters;
+        self.zzed_review.chapter_stamps = self.file_stamps(cx);
         self.zzed_review.active_chapter = None;
         match show.filter(|index| *index < self.zzed_review.chapters.len()) {
             Some(index) => self.zzed_show_chapter(index, window, cx),
             None => cx.notify(),
         }
+    }
+
+    /// Files added, removed or changed since the chapters were set.
+    pub(crate) fn zzed_changed_since_chapters(&self, cx: &App) -> Vec<RepoPath> {
+        if self.zzed_review.chapters.is_empty() {
+            return Vec::new();
+        }
+        let current = self.file_stamps(cx);
+        let baseline = &self.zzed_review.chapter_stamps;
+        let mut changed = current
+            .iter()
+            .filter(|(path, stamp)| baseline.get(*path) != Some(*stamp))
+            .map(|(path, _)| path.clone())
+            .chain(
+                baseline
+                    .keys()
+                    .filter(|path| !current.contains_key(*path))
+                    .cloned(),
+            )
+            .collect::<Vec<_>>();
+        changed.sort();
+        changed
+    }
+
+    pub(crate) fn zzed_project(&self, cx: &App) -> Option<Entity<Project>> {
+        Some(self.workspace.upgrade()?.read(cx).project().clone())
+    }
+
+    pub(crate) fn zzed_workspace(&self) -> Option<Entity<Workspace>> {
+        self.workspace.upgrade()
+    }
+
+    fn file_stamps(&self, cx: &App) -> HashMap<RepoPath, FileStamp> {
+        let Some(repo) = self.branch_diff.read(cx).repo() else {
+            return HashMap::default();
+        };
+        let project = self.zzed_project(cx);
+        let repo = repo.read(cx);
+        self.zzed_review
+            .files
+            .iter()
+            .map(|(path, status)| {
+                let entry = project.as_ref().and_then(|project| {
+                    let project_path = repo.repo_path_to_project_path(path, cx)?;
+                    project.read(cx).entry_for_path(&project_path, cx)
+                });
+                let stamp = FileStamp {
+                    status: *status,
+                    modified: entry
+                        .and_then(|entry| entry.mtime)
+                        .map(|mtime| mtime.timestamp_for_user()),
+                    size: entry.map_or(0, |entry| entry.size),
+                };
+                (path.clone(), stamp)
+            })
+            .collect()
     }
 
     pub(crate) fn zzed_show_chapter(

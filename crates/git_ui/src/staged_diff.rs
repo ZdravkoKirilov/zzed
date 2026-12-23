@@ -90,6 +90,11 @@ pub struct StagedDiff {
 }
 
 impl StagedDiff {
+    // Zzed: the review bar and agent tools work on the diff underneath.
+    pub(crate) fn zzed_diff(&self) -> &Entity<DiffMultibuffer> {
+        &self.diff
+    }
+
     pub(crate) fn register(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
         let _ = workspace;
         workspace::register_serializable_item::<Self>(cx);

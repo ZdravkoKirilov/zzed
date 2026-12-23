@@ -98,6 +98,8 @@ mod zzed_thread_target;
 #[path = "zzed_coordination.rs"]
 mod zzed_coordination;
 pub(crate) use zzed_thread_target::{current_thread_title, route_selection_to_last_focused_tab};
+#[cfg(test)]
+pub(crate) use zzed_thread_target::{agent_threads, ask_agent};
 
 const PANEL_WAIT_INTERVAL: Duration = Duration::from_millis(100);
 const PANEL_WAIT_ATTEMPTS: usize = 300;
@@ -119,6 +121,9 @@ pub(super) fn init(cx: &mut App) {
     cx.set_global(editor::ZzedCurrentThreadTitle(Rc::new(
         current_thread_title,
     )));
+    cx.set_global(git_ui::zzed_review_view::ZzedAgentThreads(Rc::new(
+        zzed_thread_target::agent_threads,
+    )));
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
             workspace
@@ -129,6 +134,7 @@ pub(super) fn init(cx: &mut App) {
                     move_active_tab_to_panel(workspace, window, cx);
                 })
                 .register_action(zzed_thread_target::toggle_picker)
+                .register_action(zzed_thread_target::ask_agent)
                 .register_action(zzed_continue_thread::continue_panel_thread)
                 .register_action(|workspace, action: &NewThreadInTab, window, cx| {
                     new_thread_in_tab(workspace, action.agent.clone(), window, cx);

@@ -3,10 +3,12 @@
 //! Upstream always uses the agent panel's thread. Here the default target is
 //! the last-focused thread, a center tab or the panel, and
 //! `agent::AddSelectionToThreadPicker` lets the user pick any open thread.
+//! The diff review bar's prompts (`git::ZzedAskAgent`) go to the same thread.
 
 use std::sync::Arc;
 
 use fuzzy::{StringMatch, StringMatchCandidate};
+use git_ui::zzed_review_view::{ZzedAgentThread, ZzedAskAgent};
 use gpui::{
     App, Context, DismissEvent, Entity, Focusable as _, SharedString, Task, WeakEntity, Window,
 };
@@ -104,6 +106,92 @@ fn send_to_panel(
         return;
     };
     insert_selection(&conversation_view, selection, window, cx);
+}
+
+/// Puts the prompt in the composer of the thread a selection would go to,
+/// without sending it.
+pub(crate) fn ask_agent(
+    workspace: &mut Workspace,
+    action: &ZzedAskAgent,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+        return;
+    };
+    let chosen = action.thread.as_deref().and_then(|key| {
+        open_threads(workspace, &panel, cx)
+            .into_iter()
+            .find(|entry| thread_key(&entry.target) == key)
+    });
+    let tab = match chosen.map(|entry| entry.target) {
+        Some(ThreadTarget::Tab(tab)) => Some(tab),
+        Some(ThreadTarget::Panel) => None,
+        None => last_focused_tab(workspace, cx),
+    };
+    let conversation_view = match tab {
+        Some(tab) => {
+            workspace.activate_item(&tab, true, true, window, cx);
+            tab.read(cx).conversation_view.clone()
+        }
+        None => {
+            let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+                return;
+            };
+            if !panel.focus_handle(cx).contains_focused(window, cx) {
+                workspace.toggle_panel_focus::<AgentPanel>(window, cx);
+            }
+            let Some(conversation_view) = panel.read(cx).active_conversation_view().cloned() else {
+                return;
+            };
+            conversation_view
+        }
+    };
+    let prompt = action.prompt.clone();
+    conversation_view.update(cx, |_, cx| {
+        cx.defer_in(window, move |conversation_view, window, cx| {
+            let Some(thread) = conversation_view.active_thread().cloned() else {
+                log::warn!("No agent thread is ready for the review prompt");
+                return;
+            };
+            let message_editor = thread.read(cx).message_editor.clone();
+            message_editor.update(cx, |message_editor, cx| {
+                message_editor.insert_text(&prompt, window, cx)
+            });
+            window.focus(&message_editor.focus_handle(cx), cx);
+        });
+    });
+}
+
+/// The workspace's open threads for the review bar, keyed so a later
+/// [`ZzedAskAgent`] can name one.
+pub(crate) fn agent_threads(workspace: &Entity<Workspace>, cx: &App) -> Vec<ZzedAgentThread> {
+    let workspace = workspace.read(cx);
+    let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+        return Vec::new();
+    };
+    let current = match last_focused_tab(workspace, cx) {
+        Some(tab) => thread_key(&ThreadTarget::Tab(tab)),
+        None => thread_key(&ThreadTarget::Panel),
+    };
+    open_threads(workspace, &panel, cx)
+        .into_iter()
+        .map(|entry| {
+            let key = thread_key(&entry.target);
+            ZzedAgentThread {
+                is_current: key == current,
+                key: key.into(),
+                title: plain_tab_title(&entry.title),
+            }
+        })
+        .collect()
+}
+
+fn thread_key(target: &ThreadTarget) -> String {
+    match target {
+        ThreadTarget::Tab(tab) => format!("tab-{}", tab.entity_id().as_u64()),
+        ThreadTarget::Panel => "panel".to_string(),
+    }
 }
 
 /// Deferred, as upstream does, so the thread's editor has taken focus first.

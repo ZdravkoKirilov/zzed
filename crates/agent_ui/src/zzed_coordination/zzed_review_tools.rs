@@ -16,7 +16,11 @@ fn parse_diff_kind(diff: Option<&str>) -> Result<Option<ZzedReviewDiffKind>> {
         None | Some("") => Ok(None),
         Some("uncommitted") => Ok(Some(ZzedReviewDiffKind::Uncommitted)),
         Some("branch") => Ok(Some(ZzedReviewDiffKind::Branch)),
-        Some(other) => bail!("Unknown diff {other:?}: use \"uncommitted\" or \"branch\""),
+        Some("staged") => Ok(Some(ZzedReviewDiffKind::Staged)),
+        Some("unstaged") => Ok(Some(ZzedReviewDiffKind::Unstaged)),
+        Some(other) => bail!(
+            "Unknown diff {other:?}: use \"uncommitted\", \"branch\", \"staged\" or \"unstaged\""
+        ),
     }
 }
 
@@ -43,7 +47,7 @@ async fn open_review(
     Ok((workspace, window))
 }
 
-/// Lists the files changed in the user's diff view (opening it if needed): each file's git status, whether it looks like a test, whether the user has marked it viewed, and whether it is shown right now, plus the shown files in the order the user sees them. `diff` is "uncommitted" (working changes against HEAD) or "branch" (everything on the branch against the default branch); by default the diff already open, else the user's configured one.
+/// Lists the files changed in the user's diff view (opening it if needed): each file's git status, whether it looks like a test, whether the user has marked it viewed, and whether it is shown right now, plus the shown files in the order the user sees them. `diff` is "uncommitted" (working changes against HEAD), "branch" (everything on the branch against the default branch), "staged" (staged changes against HEAD) or "unstaged" (changes not staged yet); by default the diff already open, else the user's configured one.
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct ListReviewFilesInput {
     #[serde(default)]
@@ -76,7 +80,7 @@ impl McpServerTool for ListReviewFilesTool {
     }
 }
 
-/// Shows the user only the given changed files in their diff view, in the given order, so you can walk them through one concept: put the files in the order that tells the story (for example the data model, then the API, then the UI). Paths are repository-relative (absolute paths inside the repository work too); paths that aren't in the diff are returned in `not_in_diff`. Omit `files` to show every changed file in the diff's own order again. `hide_tests` hides test files (it defaults to false when you pass files, and is left as it is otherwise). `diff` is "uncommitted" or "branch", as in `list_review_files`. The user can change the selection and order back in the diff's review bar.
+/// Shows the user only the given changed files in their diff view, in the given order, so you can walk them through one concept: put the files in the order that tells the story (for example the data model, then the API, then the UI). Paths are repository-relative (absolute paths inside the repository work too); paths that aren't in the diff are returned in `not_in_diff`. Omit `files` to show every changed file in the diff's own order again. `hide_tests` hides test files (it defaults to false when you pass files, and is left as it is otherwise). `diff` is as in `list_review_files`. The user can change the selection and order back in the diff's review bar.
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct ShowReviewFilesInput {
     #[serde(default)]
@@ -160,7 +164,7 @@ pub(super) struct ChapterInput {
     files: Vec<String>,
 }
 
-/// Splits the user's diff review into chapters that tell the story of a change, such as "1. Data model", "2. API", "3. UI", each with its files in reading order and a short note. The user steps through them from the diff's review bar, and you can move them along with `show_review_chapter` as the conversation goes. Replaces any earlier chapters and shows chapter `show` (one-based, default 1). Paths are repository-relative (absolute paths inside the repository work too); paths that aren't in the diff are returned in `not_in_diff`. `diff` is "uncommitted" or "branch", as in `list_review_files`.
+/// Splits the user's diff review into chapters that tell the story of a change, such as "1. Data model", "2. API", "3. UI", each with its files in reading order and a short note. The user steps through them from the diff's review bar, and you can move them along with `show_review_chapter` as the conversation goes. Replaces any earlier chapters, and the review bar marks them outdated once files of the diff change (the review state lists those files in `changed_since_chapters`). Shows chapter `show` (one-based, default 1). Paths are repository-relative (absolute paths inside the repository work too); paths that aren't in the diff are returned in `not_in_diff`. `diff` is as in `list_review_files`.
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct SetReviewChaptersInput {
     chapters: Vec<ChapterInput>,
@@ -256,7 +260,7 @@ impl McpServerTool for ShowReviewChapterTool {
     }
 }
 
-/// Points the user at specific lines in their diff view: scrolls there and highlights them, with an optional short note shown in the review bar. Use it for "this check here" moments. `start_line` and `end_line` are one-based lines of the file as it is now (end defaults to start), and may be outside the changed lines: they're added to the diff. The file is shown even if the current filters hide it. Omit `path` to stop pointing. Choosing files or chapters also stops pointing. `diff` is "uncommitted" or "branch", as in `list_review_files`.
+/// Points the user at specific lines in their diff view: scrolls there and highlights them, with an optional short note shown in the review bar. Use it for "this check here" moments. `start_line` and `end_line` are one-based lines of the file as it is now (end defaults to start), and may be outside the changed lines: they're added to the diff. The file is shown even if the current filters hide it. Omit `path` to stop pointing. Choosing files or chapters also stops pointing. `diff` is as in `list_review_files`.
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct ShowReviewCodeInput {
     #[serde(default)]
