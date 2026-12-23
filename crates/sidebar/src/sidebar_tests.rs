@@ -1625,6 +1625,12 @@ async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     save_n_test_threads(1, &project, cx).await;
+    // Zzed: an empty pane's tab bar has its own "+", which `ICON-Plus` would find instead.
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.tab_bar.get_or_insert_default().show = Some(false);
+        });
+    });
 
     for (query, panel_alpha) in [("my-project", 1.0), ("", 1.0), ("", 0.0), ("", 0.2)] {
         set_sidebar_test_panel_alpha(panel_alpha, cx);
