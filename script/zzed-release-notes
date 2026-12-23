@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Writes the notes for a Zzed release, from the commits since the previous release.
+
+Usage: script/zzed-release-notes <previous tag> [<ref>]
+
+Zzed has no pull requests to collect "Release Notes:" sections from, so the notes come from commit
+subjects, which are already written for people. Only commits on zzed's own line count: an upstream
+merge brings in hundreds of Zed's commits, so it gets one line naming the Zed version instead.
+"""
+
+import os
+import re
+import subprocess
+import sys
+
+REPOSITORY = "ZdravkoKirilov/zzed"
+SECTIONS = ["Features", "Improvements", "Bug fixes"]
+FEATURE_VERBS = {"add", "bring", "give", "introduce", "let", "show", "support"}
+# Changes to these alone don't change the app, such as the release workflow or the README.
+PROCESS_PATHS = re.compile(r"^(\.github/|docs/|script/)|\.md$")
+INSTALL_NOTE = (
+    "Windows: download and run `Zzed-windows-x86_64.exe`. The installer is unsigned, so "
+    "SmartScreen asks first: choose **More info**, then **Run anyway**. The `zed-remote-server` "
+    "files are downloaded by Zzed itself when you connect to WSL or SSH."
+)
+
+
+def git(*args):
+    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+
+def zed_version(ref):
+    match = re.search(r'^version = "(.+)"$', git("show", f"{ref}:crates/zed/Cargo.toml"), re.M)
+    return match.group(1) if match else None
+
+
+def section(subject):
+    verb = subject.split(" ", 1)[0].lower()
+    if verb.startswith("fix"):
+        return "Bug fixes"
+    if verb in FEATURE_VERBS:
+        return "Features"
+    return "Improvements"
+
+
+def main():
+    if len(sys.argv) not in (2, 3):
+        sys.exit(__doc__.strip().splitlines()[2])
+    previous_tag = sys.argv[1]
+    ref = sys.argv[2] if len(sys.argv) == 3 else "HEAD"
+
+    notes = {name: [] for name in SECTIONS}
+    upstream_merged = False
+    log = git("log", "--first-parent", "--reverse", "--format=%H %P%x09%s", f"{previous_tag}..{ref}")
+    for line in log.splitlines():
+        hashes, subject = line.split("\t", 1)
+        commit, *parents = hashes.split()
+        if len(parents) > 1:
+            upstream_merged = upstream_merged or "upstream" in subject.lower()
+            continue
+        paths = git("diff-tree", "--no-commit-id", "--name-only", "-r", commit).split()
+        if paths and all(PROCESS_PATHS.search(path) for path in paths):
+            continue
+        subject = re.sub(r"^[\w-]+: ", "", subject)
+        notes[section(subject)].append(subject[:1].upper() + subject[1:])
+
+    lines = []
+    for name in SECTIONS:
+        if notes[name]:
+            lines += [f"### {name}", "", *(f"- {subject}" for subject in notes[name]), ""]
+    if upstream_merged:
+        version = zed_version(ref)
+        previous_version = zed_version(previous_tag)
+        if version != previous_version:
+            upstream = f"now based on Zed {version} (was {previous_version})"
+        else:
+            upstream = f"still based on Zed {version}"
+        lines += ["### From upstream Zed", "", f"- Merged the latest Zed changes, {upstream}.", ""]
+    if not lines:
+        lines += ["No changes to the app since the previous release.", ""]
+
+    # In the release workflow, ref is a commit and the tag doesn't exist yet, but it will by the time
+    # anyone follows the link.
+    compare_to = os.environ.get("ZZED_RELEASE_TAG", ref)
+    compare = f"https://github.com/{REPOSITORY}/compare/{previous_tag}...{compare_to}"
+    lines += [f"[All commits since {previous_tag}]({compare})", "", "---", "", INSTALL_NOTE]
+    print("\n".join(lines))
+
+
+main()

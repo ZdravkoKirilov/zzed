@@ -110,10 +110,21 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.version.outputs.tag }}
     steps:
+    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        fetch-depth: 0
+    - name: Write the release notes
+      env:
+        ZZED_RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      run: |
+        previous_tag=$(gh release view --json tagName --jq .tagName)
+        git fetch --quiet origin "refs/tags/$previous_tag:refs/tags/$previous_tag"
+        script/zzed-release-notes "$previous_tag" "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
+        cat "$RUNNER_TEMP/notes.md"
     - name: Publish the release
       run: |
         gh run download "$GITHUB_RUN_ID" --dir artifacts
         gh release create "$TAG" artifacts/*/* \
           --target "$GITHUB_SHA" \
           --title "Zzed ${TAG#zzed-}" \
-          --notes "Windows: download and run \`Zzed-windows-x86_64.exe\`. The installer is unsigned, so SmartScreen asks first: choose **More info**, then **Run anyway**. The \`zed-remote-server\` files are downloaded by Zzed itself when you connect to WSL or SSH."
+          --notes-file "$RUNNER_TEMP/notes.md"
