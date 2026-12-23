@@ -1,11 +1,13 @@
 //! Zzed: the "Add to Agent Thread" entry, labeled with the current thread's
 //! title. Choosing it sends the selection to that thread, as upstream does; the
 //! button at its end opens the picker that sends it to another open thread.
+//! "Explain Selection" follows it.
 
 use std::rc::Rc;
 
 use super::AddSelectionToThread;
 use crate::Editor;
+use crate::zzed_explain::ExplainCode;
 use gpui::{App, Entity, FocusHandle, Global, SharedString};
 use ui::{ContextMenu, IconName};
 use util::truncate_and_trailoff;
@@ -43,7 +45,9 @@ pub(super) fn add(
     editor_focus: Option<&FocusHandle>,
 ) -> ContextMenu {
     let Some(editor_focus) = editor_focus.cloned() else {
-        return menu.action(label, Box::new(AddSelectionToThread));
+        return menu
+            .action(label, Box::new(AddSelectionToThread))
+            .action("Explain Selection", Box::new(ExplainCode::default()));
     };
     menu.end_slot_action(Box::new(AddSelectionToThreadPicker))
         .entry_with_end_slot(
@@ -67,6 +71,7 @@ pub(super) fn add(
                 window.dispatch_action(Box::new(AddSelectionToThreadPicker), cx);
             },
         )
+        .action("Explain Selection", Box::new(ExplainCode::default()))
 }
 
 #[cfg(test)]

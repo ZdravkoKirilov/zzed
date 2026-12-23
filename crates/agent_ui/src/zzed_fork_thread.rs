@@ -5,14 +5,15 @@
 //! cursors (Claude Code) fork at the cursor after the turn, and Droid, which has none,
 //! forks through the turn that holds one of its messages.
 
-use acp_thread::AcpThread;
+use acp_thread::{AcpThread, ExistingSession};
 use agent_client_protocol::v2::schema as acp;
+use anyhow::Result;
 use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
 use gpui::{
-    AnyElement, App, Entity, IntoElement as _, SharedString, TaskExt as _, WeakEntity, Window,
+    AnyElement, App, Entity, IntoElement as _, SharedString, Task, TaskExt as _, WeakEntity, Window,
 };
 use ui::{ContextMenu, IconButton, IconName, IconSize, PopoverMenu, Tooltip, prelude::*};
-use workspace::Workspace;
+use workspace::{PathList, Workspace};
 
 use super::AgentPanel;
 use super::zzed_thread_tab::zzed_continue_thread::{
@@ -129,6 +130,31 @@ pub(crate) fn render_fork_button(
     )
 }
 
+/// Starts forking `source`'s session through the turn that ends at
+/// `entry_index`, if its agent can fork there.
+pub(crate) fn start_fork(
+    source: &Entity<AcpThread>,
+    entry_index: usize,
+    cx: &mut App,
+) -> Option<(Task<Result<ExistingSession>>, PathList)> {
+    let thread = source.read(cx);
+    let fork_point = fork_point(thread, entry_index)?;
+    let connection = thread.connection().clone();
+    let work_dirs = thread
+        .work_dirs()
+        .cloned()
+        .unwrap_or_else(|| thread.project().read(cx).default_path_list(cx));
+    let fork = match fork_point {
+        ForkPoint::Cursor(cursor_id) => {
+            connection.fork_session(source, Some(cursor_id), work_dirs.clone(), cx)
+        }
+        ForkPoint::AgentMessage(message_id) => {
+            connection.zzed_fork_session_through_message(source, message_id, work_dirs.clone(), cx)
+        }
+    };
+    Some((fork, work_dirs))
+}
+
 pub(super) fn fork_thread_at(
     source: &Entity<AcpThread>,
     entry_index: usize,
@@ -137,25 +163,12 @@ pub(super) fn fork_thread_at(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let thread = source.read(cx);
-    let Some(fork_point) = fork_point(thread, entry_index) else {
-        return;
-    };
-    let connection = thread.connection().clone();
-    let work_dirs = thread
-        .work_dirs()
-        .cloned()
-        .unwrap_or_else(|| thread.project().read(cx).default_path_list(cx));
-    let title = thread
+    let title = source
+        .read(cx)
         .title()
         .map(|title| SharedString::from(format!("{title} (fork)")));
-    let fork = match fork_point {
-        ForkPoint::Cursor(cursor_id) => {
-            connection.fork_session(source, Some(cursor_id), work_dirs.clone(), cx)
-        }
-        ForkPoint::AgentMessage(message_id) => {
-            connection.zzed_fork_session_through_message(source, message_id, work_dirs.clone(), cx)
-        }
+    let Some((fork, work_dirs)) = start_fork(source, entry_index, cx) else {
+        return;
     };
     window
         .spawn(cx, async move |cx| {

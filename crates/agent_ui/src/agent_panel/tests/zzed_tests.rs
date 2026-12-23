@@ -289,3 +289,47 @@ async fn test_zzed_review_prompts_go_to_the_chosen_thread(cx: &mut TestAppContex
     assert_eq!(composer_text(&panel_view, &cx), "Next chapter");
     assert_eq!(composer_text(&tab_view, &cx), "Build chapters");
 }
+
+#[gpui::test]
+async fn test_zzed_explain_in_chat_fills_in_the_prompt(cx: &mut TestAppContext) {
+    let (panel, mut cx) = setup_panel(cx).await;
+    cx.update(|_, cx| zzed_thread_tab::init(cx));
+    let workspace = panel
+        .read_with(&cx, |panel, _| panel.workspace.upgrade())
+        .expect("workspace");
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.add_panel(panel.clone(), window, cx);
+    });
+    open_thread_with_custom_connection(&panel, StubAgentConnection::new(), &mut cx);
+    let view = panel.read_with(&cx, |panel, _| {
+        panel.active_conversation_view().expect("view").clone()
+    });
+
+    let action = editor::zzed_explain::ExplainCode {
+        style: Some("Caveman".into()),
+        answer_in: Some(editor::zzed_explain::ExplainAnswerIn::Chat),
+        scope: Some("Explain the staged changes in this file:\n- a.rs".into()),
+        thread: None,
+    };
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        zzed_thread_tab::zzed_explain::explain_code(workspace, &action, window, cx)
+    });
+    cx.run_until_parked();
+
+    let text = cx.read(|cx| {
+        let thread_view = view.read(cx).active_thread().expect("loaded thread");
+        thread_view.read(cx).message_editor.read(cx).text(cx)
+    });
+    assert!(
+        text.starts_with(
+            "Explain the staged changes in this file:\n- a.rs\n\nExplain it caveman style"
+        ),
+        "{text}"
+    );
+    let choices = cx.read(editor::zzed_explain::explain_choices);
+    assert_eq!(choices.style, "Caveman");
+    assert_eq!(
+        choices.answer_in,
+        editor::zzed_explain::ExplainAnswerIn::Chat
+    );
+}

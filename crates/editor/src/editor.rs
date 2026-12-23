@@ -39,6 +39,7 @@ mod jsx_tag_auto_close;
 mod linked_editing_ranges;
 mod lsp_ext;
 mod mouse_context_menu;
+pub mod zzed_explain; // Zzed: "Explain" for selections and diffs
 pub mod movement;
 mod persistence;
 mod runnables;

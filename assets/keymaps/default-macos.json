@@ -165,6 +165,8 @@
       "cmd->": "agent::AddSelectionToThread",
       // Zzed: pick which open thread gets the selection.
       "cmd-alt->": "agent::AddSelectionToThreadPicker",
+      // Zzed: ask an agent to explain the selection.
+      "cmd-alt-x": "agent::ExplainCode",
       "cmd-alt-e": "editor::SelectEnclosingSymbol",
       "alt-enter": "editor::OpenSelectionsInMultibuffer",
       "alt-cmd-f": "text_finder::Toggle",

@@ -92,14 +92,16 @@ pub(crate) fn extend_panel_menu(
     extend_menu_with_continue(menu, workspace, source).separator()
 }
 
+#[path = "zzed_explain.rs"]
+pub(crate) mod zzed_explain;
 #[path = "zzed_thread_target.rs"]
 mod zzed_thread_target;
 
 #[path = "zzed_coordination.rs"]
 mod zzed_coordination;
-pub(crate) use zzed_thread_target::{current_thread_title, route_selection_to_last_focused_tab};
 #[cfg(test)]
 pub(crate) use zzed_thread_target::{agent_threads, ask_agent};
+pub(crate) use zzed_thread_target::{current_thread_title, route_selection_to_last_focused_tab};
 
 const PANEL_WAIT_INTERVAL: Duration = Duration::from_millis(100);
 const PANEL_WAIT_ATTEMPTS: usize = 300;
@@ -135,6 +137,7 @@ pub(super) fn init(cx: &mut App) {
                 })
                 .register_action(zzed_thread_target::toggle_picker)
                 .register_action(zzed_thread_target::ask_agent)
+                .register_action(zzed_explain::explain_code)
                 .register_action(zzed_continue_thread::continue_panel_thread)
                 .register_action(|workspace, action: &NewThreadInTab, window, cx| {
                     new_thread_in_tab(workspace, action.agent.clone(), window, cx);

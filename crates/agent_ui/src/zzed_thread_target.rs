@@ -187,6 +187,22 @@ pub(crate) fn agent_threads(workspace: &Entity<Workspace>, cx: &App) -> Vec<Zzed
         .collect()
 }
 
+/// The open chat that `key`, from [`agent_threads`], names.
+pub(super) fn conversation_for_key(
+    workspace: &Workspace,
+    key: &str,
+    cx: &App,
+) -> Option<Entity<ConversationView>> {
+    let panel = workspace.panel::<AgentPanel>(cx)?;
+    let entry = open_threads(workspace, &panel, cx)
+        .into_iter()
+        .find(|entry| thread_key(&entry.target) == key)?;
+    match entry.target {
+        ThreadTarget::Tab(tab) => Some(tab.read(cx).conversation_view.clone()),
+        ThreadTarget::Panel => panel.read(cx).active_conversation_view().cloned(),
+    }
+}
+
 fn thread_key(target: &ThreadTarget) -> String {
     match target {
         ThreadTarget::Tab(tab) => format!("tab-{}", tab.entity_id().as_u64()),

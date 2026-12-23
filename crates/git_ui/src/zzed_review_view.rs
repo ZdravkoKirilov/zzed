@@ -711,6 +711,20 @@ impl Render for ZzedReviewToolbar {
                         }),
                 )
             })
+            .when(shown > 0, |this| {
+                let scope = explain_scope(
+                    kind,
+                    &review.shown_files(),
+                    diff.read(cx).zzed_merge_base_ref(cx),
+                );
+                this.child(render_explain_button(
+                    shown,
+                    scope,
+                    thread.clone(),
+                    target.as_ref().map(|target| target.title.clone()),
+                    cx,
+                ))
+            })
             .child(render_thread_target(
                 target,
                 threads,
@@ -923,6 +937,160 @@ fn render_story_row(
             );
     }
     Some(row.into_any_element())
+}
+
+/// What "Explain" covers in a diff view: the files it shows, so filters and
+/// the open chapter narrow it.
+fn explain_scope(kind: ZzedReviewDiffKind, files: &[RepoPath], base_ref: Option<String>) -> String {
+    let paths = files
+        .iter()
+        .map(|path| path.as_unix_str().to_string())
+        .collect::<Vec<_>>();
+    let quoted = paths
+        .iter()
+        .map(|path| format!("'{path}'"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let command = match kind {
+        ZzedReviewDiffKind::Uncommitted => format!("git diff HEAD -- {quoted}"),
+        ZzedReviewDiffKind::Staged => format!("git diff --cached -- {quoted}"),
+        ZzedReviewDiffKind::Unstaged => format!("git diff -- {quoted}"),
+        ZzedReviewDiffKind::Branch => format!(
+            "git diff $(git merge-base {} HEAD) -- {quoted}",
+            base_ref.as_deref().unwrap_or("origin/HEAD")
+        ),
+    };
+    let untracked = match kind {
+        ZzedReviewDiffKind::Uncommitted | ZzedReviewDiffKind::Unstaged => {
+            " New files that git doesn't track yet don't show in it: read those directly."
+        }
+        _ => "",
+    };
+    format!(
+        "Explain the {} in {}:\n{}\n\nSee them with `{command}`.{untracked}",
+        kind.description(),
+        if paths.len() == 1 {
+            "this file"
+        } else {
+            "these files"
+        },
+        paths
+            .iter()
+            .map(|path| format!("- {path}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// "Explain N files", with a menu for the style and where the answer goes.
+fn render_explain_button(
+    shown: usize,
+    scope: String,
+    thread: Option<String>,
+    chat_title: Option<SharedString>,
+    cx: &App,
+) -> AnyElement {
+    use editor::zzed_explain::{
+        EXPLAIN_STYLES, ExplainAnswerIn, ExplainChoices, ExplainCode, explain_choices,
+        remember_explain_choices,
+    };
+    let choices = explain_choices(cx);
+    let chat_label = match &chat_title {
+        Some(title) => format!(
+            "“{}”",
+            util::truncate_and_trailoff(title, MAX_THREAD_TITLE_CHARS)
+        ),
+        None => "The agent panel's chat".to_string(),
+    };
+    let destination = match choices.answer_in {
+        ExplainAnswerIn::SideTab => "a side tab".to_string(),
+        ExplainAnswerIn::Chat => chat_label.clone(),
+    };
+    let explain = {
+        move |style: Option<String>, window: &mut Window, cx: &mut App| {
+            window.dispatch_action(
+                Box::new(ExplainCode {
+                    style,
+                    answer_in: None,
+                    scope: Some(scope.clone()),
+                    thread: thread.clone(),
+                }),
+                cx,
+            );
+        }
+    };
+    h_flex()
+        .child(
+            Button::new(
+                "zzed-review-explain",
+                if shown == 1 {
+                    "Explain 1 file".to_string()
+                } else {
+                    format!("Explain {shown} files")
+                },
+            )
+            .label_size(LabelSize::Small)
+            .start_icon(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall))
+            .tooltip(Tooltip::text(format!(
+                "Ask the agent to explain the files shown, {} style, answered in {destination}",
+                choices.style
+            )))
+            .on_click({
+                let explain = explain.clone();
+                move |_, window, cx| explain(None, window, cx)
+            }),
+        )
+        .child(
+            PopoverMenu::new("zzed-review-explain-options")
+                .trigger(
+                    IconButton::new("zzed-review-explain-options-trigger", IconName::ChevronDown)
+                        .icon_size(IconSize::XSmall)
+                        .tooltip(Tooltip::text("Explain style and where the answer goes")),
+                )
+                .menu(move |window, cx| {
+                    let choices = explain_choices(cx);
+                    let explain = explain.clone();
+                    let chat_label = chat_label.clone();
+                    Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                        menu = menu.header("Explain");
+                        for style in EXPLAIN_STYLES {
+                            let explain = explain.clone();
+                            menu = menu.toggleable_entry(
+                                style.name,
+                                choices.style == style.name,
+                                IconPosition::Start,
+                                None,
+                                move |window, cx| explain(Some(style.name.to_string()), window, cx),
+                            );
+                        }
+                        menu = menu.separator().header("Answer in");
+                        for (label, answer_in) in [
+                            ("Side tab".to_string(), ExplainAnswerIn::SideTab),
+                            (chat_label.clone(), ExplainAnswerIn::Chat),
+                        ] {
+                            let style = choices.style.clone();
+                            menu = menu.toggleable_entry(
+                                label,
+                                choices.answer_in == answer_in,
+                                IconPosition::Start,
+                                None,
+                                move |_, cx| {
+                                    remember_explain_choices(
+                                        ExplainChoices {
+                                            style: style.clone(),
+                                            answer_in,
+                                        },
+                                        cx,
+                                    );
+                                    cx.refresh_windows();
+                                },
+                            );
+                        }
+                        menu
+                    }))
+                }),
+        )
+        .into_any_element()
 }
 
 fn ask_agent(prompt: String, thread: Option<String>, window: &mut Window, cx: &mut App) {
@@ -1262,6 +1430,7 @@ impl PickerDelegate for ReviewFilesDelegate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use git::repository::repo_path;
     use gpui::{TestAppContext, VisualTestContext};
     use project::{FakeFs, Project};
     use serde_json::json;
@@ -1602,5 +1771,20 @@ mod tests {
                 .pointing_at
                 .is_none()
         );
+    }
+
+    #[test]
+    fn explain_scope_names_the_files_and_how_to_see_them() {
+        let files = vec![repo_path("src/api.rs"), repo_path("src/ui.rs")];
+        let scope = explain_scope(ZzedReviewDiffKind::Branch, &files, Some("main".into()));
+        assert!(scope.starts_with(
+            "Explain the branch's changes in these files:\n- src/api.rs\n- src/ui.rs"
+        ));
+        assert!(
+            scope.contains("`git diff $(git merge-base main HEAD) -- 'src/api.rs' 'src/ui.rs'`")
+        );
+        let scope = explain_scope(ZzedReviewDiffKind::Staged, &files[..1], None);
+        assert!(scope.starts_with("Explain the staged changes in this file:"));
+        assert!(!scope.contains("track"));
     }
 }

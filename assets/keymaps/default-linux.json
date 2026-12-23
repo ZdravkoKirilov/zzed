@@ -141,6 +141,8 @@
       "ctrl-f": "buffer_search::Deploy",
       "ctrl-h": "buffer_search::DeployReplace",
       "ctrl->": "agent::AddSelectionToThread",
+      // Zzed: ask an agent to explain the selection.
+      "ctrl-alt-x": "agent::ExplainCode",
       "ctrl-alt-e": "editor::SelectEnclosingSymbol",
       "ctrl-shift-backspace": "editor::GoToPreviousChange",
       "ctrl-shift-alt-backspace": "editor::GoToNextChange",

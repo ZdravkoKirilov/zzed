@@ -475,13 +475,50 @@ impl ThreadView {
         if self.is_subagent() {
             return None;
         }
-        crate::agent_panel::zzed_fork_thread::render_fork_button(
+        let fork_button = crate::agent_panel::zzed_fork_thread::render_fork_button(
             thread,
             entry_ix,
             &self.server_view,
             &self.workspace,
             cx,
-        )
+        );
+        let explain_again = self.server_view.upgrade().and_then(|server_view| {
+            let is_last_turn = entry_ix + 1 == thread.read(cx).entries().len();
+            let this = cx.weak_entity();
+            crate::agent_panel::zzed_thread_tab::zzed_explain::render_explain_again(
+                server_view.read(cx).thread_id,
+                is_last_turn,
+                move |style, window, cx| {
+                    let prompt =
+                        crate::agent_panel::zzed_thread_tab::zzed_explain::explain_again_prompt(
+                            style, cx,
+                        );
+                    this.update(cx, |this, cx| {
+                        let message_editor = this.message_editor.clone();
+                        let was_empty = message_editor.read(cx).is_empty(cx);
+                        message_editor.update(cx, |message_editor, cx| {
+                            message_editor.insert_text(&prompt, window, cx)
+                        });
+                        // A draft of the user's own stays theirs to send.
+                        if was_empty {
+                            this.send(window, cx);
+                        }
+                    })
+                    .ok();
+                },
+                cx,
+            )
+        });
+        match (explain_again, fork_button) {
+            (None, fork_button) => fork_button,
+            (Some(explain_again), fork_button) => Some(
+                h_flex()
+                    .gap_1()
+                    .child(explain_again)
+                    .children(fork_button)
+                    .into_any_element(),
+            ),
+        }
     }
 
     /// Lets a block of agent markdown answer `ReplyToSelection` and draw the

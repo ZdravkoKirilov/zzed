@@ -637,6 +637,14 @@ impl DiffMultibuffer {
         Some(self.workspace.upgrade()?.read(cx).project().clone())
     }
 
+    /// The ref a branch diff compares against.
+    pub(crate) fn zzed_merge_base_ref(&self, cx: &App) -> Option<String> {
+        match self.diff_base(cx) {
+            DiffBase::Merge { base_ref } => Some(base_ref.to_string()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn zzed_workspace(&self) -> Option<Entity<Workspace>> {
         self.workspace.upgrade()
     }
