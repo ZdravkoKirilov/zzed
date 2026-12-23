@@ -15,9 +15,12 @@ import sys
 
 REPOSITORY = "ZdravkoKirilov/zzed"
 SECTIONS = ["Features", "Improvements", "Bug fixes"]
-FEATURE_VERBS = {"add", "bring", "give", "introduce", "let", "show", "support"}
-# Changes to these alone don't change the app, such as the release workflow or the README.
+FEATURE_VERBS = {"add", "ask", "bring", "give", "introduce", "let", "show", "support"}
+# Changes to these alone don't change the app, such as the release workflow, the README or tests.
 PROCESS_PATHS = re.compile(r"^(\.github/|docs/|script/)|\.md$")
+TEST_PATHS = re.compile(r"(^|/)tests?(/|\.rs$)|_tests?\.rs$")
+# Refactors say so in the commit body, so they can stay out of the notes.
+NO_BEHAVIOR_CHANGE = re.compile(r"no behaviou?r change", re.I)
 INSTALL_NOTE = (
     "Windows: download and run `Zzed-windows-x86_64.exe`. The installer is unsigned, so "
     "SmartScreen asks first: choose **More info**, then **Run anyway**. The `zed-remote-server` "
@@ -59,7 +62,9 @@ def main():
             upstream_merged = upstream_merged or "upstream" in subject.lower()
             continue
         paths = git("diff-tree", "--no-commit-id", "--name-only", "-r", commit).split()
-        if paths and all(PROCESS_PATHS.search(path) for path in paths):
+        if paths and all(PROCESS_PATHS.search(path) or TEST_PATHS.search(path) for path in paths):
+            continue
+        if NO_BEHAVIOR_CHANGE.search(git("log", "-1", "--format=%b", commit)):
             continue
         subject = re.sub(r"^[\w-]+: ", "", subject)
         notes[section(subject)].append(subject[:1].upper() + subject[1:])
