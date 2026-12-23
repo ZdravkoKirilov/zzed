@@ -4,46 +4,100 @@
 //! handles [`ExplainCode`], since this crate can't depend on it.
 
 use db::kvp::KeyValueStore;
-use gpui::{Action, App, AppContext as _, Global, TaskExt as _};
+use gpui::{Action, App, AppContext as _, Global, SharedString, TaskExt as _};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use settings::{ExplainStyleContent, RegisterSetting, Settings};
 use util::ResultExt as _;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct ExplainStyle {
-    pub name: &'static str,
-    pub instruction: &'static str,
+    pub name: SharedString,
+    pub instruction: SharedString,
 }
 
-pub const EXPLAIN_STYLES: &[ExplainStyle] = &[
-    ExplainStyle {
-        name: "Normal",
-        instruction: "Explain it for an experienced developer who didn't write it: what it does, \
-                      why it's done this way, and anything surprising or risky.",
-    },
-    ExplainStyle {
-        name: "Simpler",
-        instruction: "Explain it simply: plain words, short sentences, no jargon, and leave out \
-                      details that don't change the big picture.",
-    },
-    ExplainStyle {
-        name: "Like I'm 5",
-        instruction: "Explain it like I'm five: an everyday analogy, very short sentences and no \
-                      programming terms.",
-    },
-    ExplainStyle {
-        name: "Caveman",
-        instruction: "Explain it caveman style: tiny broken sentences, only the key ideas, no \
-                      filler. Like: \"Function take list. Throw out bad thing. Give back rest.\"",
-    },
+const BUILT_IN_STYLES: &[(&str, &str)] = &[
+    (
+        "Normal",
+        "Explain it for an experienced developer who didn't write it: what it does, \
+         why it's done this way, and anything surprising or risky.",
+    ),
+    (
+        "Simpler",
+        "Explain it simply: plain words, short sentences, no jargon, and leave out \
+         details that don't change the big picture.",
+    ),
+    (
+        "Like I'm 5",
+        "Explain it like I'm five: an everyday analogy, very short sentences and no \
+         programming terms.",
+    ),
+    (
+        "Caveman",
+        "Explain it caveman style: tiny broken sentences, only the key ideas, no \
+         filler. Like: \"Function take list. Throw out bad thing. Give back rest.\"",
+    ),
 ];
 
-/// The instruction for the style called `name`, or the first style's.
-pub fn explain_style_instruction(name: &str) -> &'static str {
-    EXPLAIN_STYLES
+/// The custom styles from the `agent.explain_styles` setting.
+#[derive(Clone, RegisterSetting)]
+struct ExplainSettings {
+    custom_styles: Vec<ExplainStyleContent>,
+}
+
+impl Settings for ExplainSettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        Self {
+            custom_styles: content
+                .agent
+                .as_ref()
+                .and_then(|agent| agent.explain_styles.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// The built-in styles, then the custom ones from settings. A custom style
+/// named like a built-in one replaces its prompt.
+pub fn explain_styles(cx: &App) -> Vec<ExplainStyle> {
+    let mut styles = BUILT_IN_STYLES
+        .iter()
+        .map(|(name, instruction)| ExplainStyle {
+            name: SharedString::new_static(name),
+            instruction: SharedString::new_static(instruction),
+        })
+        .collect::<Vec<_>>();
+    for custom in &ExplainSettings::get_global(cx).custom_styles {
+        let name = custom.name.trim();
+        let instruction = custom.prompt.trim();
+        if name.is_empty() || instruction.is_empty() {
+            continue;
+        }
+        let style = ExplainStyle {
+            name: SharedString::from(name.to_string()),
+            instruction: SharedString::from(instruction.to_string()),
+        };
+        match styles
+            .iter_mut()
+            .find(|existing| existing.name == style.name)
+        {
+            Some(existing) => *existing = style,
+            None => styles.push(style),
+        }
+    }
+    styles
+}
+
+/// The instruction for the style called `name`, or the first style's when
+/// there's no such style (for example a custom one since removed).
+pub fn explain_style_instruction(name: &str, cx: &App) -> SharedString {
+    let styles = explain_styles(cx);
+    styles
         .iter()
         .find(|style| style.name == name)
-        .unwrap_or(&EXPLAIN_STYLES[0])
-        .instruction
+        .or(styles.first())
+        .map(|style| style.instruction.clone())
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -86,7 +140,7 @@ pub struct ExplainChoices {
 impl Default for ExplainChoices {
     fn default() -> Self {
         Self {
-            style: EXPLAIN_STYLES[0].name.to_string(),
+            style: BUILT_IN_STYLES[0].0.to_string(),
             answer_in: ExplainAnswerIn::default(),
         }
     }
@@ -128,4 +182,57 @@ pub fn remember_explain_choices(choices: ExplainChoices, cx: &mut App) {
             .await
     })
     .detach_and_log_err(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, UpdateGlobal as _};
+    use settings::SettingsStore;
+
+    #[gpui::test]
+    fn custom_styles_follow_the_built_in_ones(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.agent.get_or_insert_default().explain_styles = Some(vec![
+                        ExplainStyleContent {
+                            name: "Pirate".into(),
+                            prompt: "Explain it like a pirate.".into(),
+                        },
+                        ExplainStyleContent {
+                            name: "Simpler".into(),
+                            prompt: "Explain it in one sentence.".into(),
+                        },
+                        ExplainStyleContent {
+                            name: " ".into(),
+                            prompt: "Ignored.".into(),
+                        },
+                    ]);
+                });
+            });
+            let names = explain_styles(cx)
+                .into_iter()
+                .map(|style| style.name.to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                ["Normal", "Simpler", "Like I'm 5", "Caveman", "Pirate"]
+            );
+            assert_eq!(
+                explain_style_instruction("Simpler", cx),
+                "Explain it in one sentence."
+            );
+            assert_eq!(
+                explain_style_instruction("Pirate", cx),
+                "Explain it like a pirate."
+            );
+            assert_eq!(
+                explain_style_instruction("Removed", cx),
+                explain_style_instruction("Normal", cx)
+            );
+        });
+    }
 }

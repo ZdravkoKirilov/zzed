@@ -305,6 +305,8 @@ pub struct AgentSettingsContent {
     /// When not specified, the new chat gets the earlier thread's condensed
     /// transcript instead of a summary.
     pub handoff_summary_model: Option<LanguageModelSelection>,
+    /// Zzed: extra styles for "Explain", listed after the built-in ones.
+    pub explain_styles: Option<Vec<ExplainStyleContent>>,
     /// Model to use for context compaction (`/compact` and auto-compaction).
     /// Falls back to the thread's currently selected model when not specified.
     /// If the configured model is unavailable (provider not registered, model
@@ -733,6 +735,16 @@ impl PlaySoundWhenAgentDone {
             PlaySoundWhenAgentDone::Always => true,
         }
     }
+}
+
+/// Zzed: a custom "Explain" style.
+#[with_fallible_options]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+pub struct ExplainStyleContent {
+    /// The name shown in the style list, such as "Pirate".
+    pub name: String,
+    /// What the agent is asked to do, such as "Explain it like a pirate would.".
+    pub prompt: String,
 }
 
 #[with_fallible_options]

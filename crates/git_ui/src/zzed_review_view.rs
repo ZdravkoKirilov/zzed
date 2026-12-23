@@ -1382,7 +1382,7 @@ fn render_explain_button(
     cx: &App,
 ) -> AnyElement {
     use editor::zzed_explain::{
-        EXPLAIN_STYLES, ExplainAnswerIn, ExplainChoices, ExplainCode, explain_choices,
+        ExplainAnswerIn, ExplainChoices, ExplainCode, explain_choices, explain_styles,
         remember_explain_choices,
     };
     let choices = explain_choices(cx);
@@ -1440,18 +1440,20 @@ fn render_explain_button(
                 )
                 .menu(move |window, cx| {
                     let choices = explain_choices(cx);
+                    let styles = explain_styles(cx);
                     let explain = explain.clone();
                     let chat_label = chat_label.clone();
                     Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
                         menu = menu.header("Explain");
-                        for style in EXPLAIN_STYLES {
+                        for style in &styles {
                             let explain = explain.clone();
+                            let name = style.name.clone();
                             menu = menu.toggleable_entry(
-                                style.name,
-                                choices.style == style.name,
+                                name.clone(),
+                                choices.style == name.as_ref(),
                                 IconPosition::Start,
                                 None,
-                                move |window, cx| explain(Some(style.name.to_string()), window, cx),
+                                move |window, cx| explain(Some(name.to_string()), window, cx),
                             );
                         }
                         menu = menu.separator().header("Answer in");

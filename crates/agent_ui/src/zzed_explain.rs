@@ -8,8 +8,8 @@ use std::collections::HashSet;
 
 use agent_client_protocol::v2::schema as acp;
 use editor::zzed_explain::{
-    EXPLAIN_STYLES, ExplainAnswerIn, ExplainChoices, ExplainCode, explain_choices,
-    explain_style_instruction, remember_explain_choices,
+    ExplainAnswerIn, ExplainChoices, ExplainCode, explain_choices, explain_style_instruction,
+    explain_styles, remember_explain_choices,
 };
 use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
 use gpui::{AnyElement, App, Context, Entity, Global, SharedString, TaskExt as _, Window};
@@ -64,7 +64,7 @@ pub(crate) fn explain_code(
     };
     let prompt = format!(
         "{scope}\n\n{} {OVERVIEW_INSTRUCTION}",
-        explain_style_instruction(&choices.style)
+        explain_style_instruction(&choices.style, cx)
     );
     match choices.answer_in {
         ExplainAnswerIn::Chat => {
@@ -232,7 +232,7 @@ fn open_side_tab(
 pub(crate) fn render_explain_again(
     thread_id: ThreadId,
     is_last_turn: bool,
-    on_style: impl Fn(&'static str, &mut Window, &mut App) + Clone + 'static,
+    on_style: impl Fn(&str, &mut Window, &mut App) + Clone + 'static,
     cx: &App,
 ) -> Option<AnyElement> {
     let is_explain_thread = cx
@@ -246,16 +246,17 @@ pub(crate) fn render_explain_again(
         h_flex()
             .gap_1()
             .children(
-                EXPLAIN_STYLES
-                    .iter()
-                    .filter(|style| style.name != current)
-                    .map(|style| {
+                explain_styles(cx)
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, style)| style.name != current)
+                    .map(|(index, style)| {
                         let on_style = on_style.clone();
                         let name = style.name;
-                        Button::new(("zzed-explain-again", name.len()), name)
+                        Button::new(("zzed-explain-again", index), name.clone())
                             .label_size(LabelSize::Small)
                             .tooltip(Tooltip::text(format!("Explain it again: {name}")))
-                            .on_click(move |_, window, cx| on_style(name, window, cx))
+                            .on_click(move |_, window, cx| on_style(&name, window, cx))
                     }),
             )
             .into_any_element(),
@@ -269,7 +270,7 @@ pub(crate) fn explain_again_prompt(style: &str, cx: &mut App) -> String {
     remember_explain_choices(choices, cx);
     format!(
         "Explain that again. {} {OVERVIEW_INSTRUCTION}",
-        explain_style_instruction(style)
+        explain_style_instruction(style, cx)
     )
 }
 
