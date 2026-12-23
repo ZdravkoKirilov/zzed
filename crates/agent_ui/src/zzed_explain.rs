@@ -74,9 +74,14 @@ pub(crate) fn explain_code(
             };
             super::zzed_thread_target::ask_agent(workspace, &action, window, cx);
         }
-        ExplainAnswerIn::SideTab => {
-            explain_in_side_tab(workspace, prompt, action.thread.as_deref(), window, cx)
-        }
+        ExplainAnswerIn::SideTab => explain_in_side_tab(
+            workspace,
+            None,
+            prompt,
+            action.thread.as_deref(),
+            window,
+            cx,
+        ),
     }
 }
 
@@ -131,8 +136,7 @@ fn source_conversation(
     thread: Option<&str>,
     cx: &App,
 ) -> Option<Entity<ConversationView>> {
-    let workspace_entity = workspace.weak_handle().upgrade()?;
-    let threads = super::zzed_thread_target::agent_threads(&workspace_entity, cx);
+    let threads = super::zzed_thread_target::threads_in(workspace, cx);
     let key = thread
         .filter(|key| {
             threads
@@ -149,8 +153,10 @@ fn source_conversation(
     super::zzed_thread_target::conversation_for_key(workspace, &key, cx)
 }
 
-fn explain_in_side_tab(
+/// Titled after the chat it's about if `title` is none.
+pub(crate) fn explain_in_side_tab(
     workspace: &mut Workspace,
+    title: Option<SharedString>,
     prompt: String,
     thread: Option<&str>,
     window: &mut Window,
@@ -166,10 +172,11 @@ fn explain_in_side_tab(
     let root_thread = source
         .as_ref()
         .and_then(|source| source.read(cx).root_thread(cx));
-    let title = root_thread
-        .as_ref()
-        .and_then(|thread| thread.read(cx).title())
-        .map(|title| SharedString::from(format!("Explain: {title}")))
+    let title = title
+        .or_else(|| {
+            let title = root_thread.as_ref()?.read(cx).title()?;
+            Some(format!("Explain: {title}").into())
+        })
         .unwrap_or_else(|| "Explain".into());
     let fork = root_thread.as_ref().and_then(|thread| {
         let last_entry = thread.read(cx).entries().len().checked_sub(1)?;

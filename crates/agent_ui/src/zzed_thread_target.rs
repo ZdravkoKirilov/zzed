@@ -166,7 +166,11 @@ pub(crate) fn ask_agent(
 /// The workspace's open threads for the review bar, keyed so a later
 /// [`ZzedAskAgent`] can name one.
 pub(crate) fn agent_threads(workspace: &Entity<Workspace>, cx: &App) -> Vec<ZzedAgentThread> {
-    let workspace = workspace.read(cx);
+    threads_in(workspace.read(cx), cx)
+}
+
+/// [`agent_threads`] for code that's updating the workspace, which can't read its entity.
+pub(super) fn threads_in(workspace: &Workspace, cx: &App) -> Vec<ZzedAgentThread> {
     let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
         return Vec::new();
     };
