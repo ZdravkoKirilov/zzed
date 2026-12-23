@@ -1,6 +1,7 @@
 //! The journal tab: the patterns met in this repository, grouped by how well
 //! they're known, and the curriculum topics not met yet.
 
+use editor::Editor;
 use gpui::{
     EventEmitter, FocusHandle, Focusable, ScrollHandle, SharedString, Subscription, WeakEntity,
     Window,
@@ -22,10 +23,84 @@ pub(super) struct JournalTab {
     found: Vec<FoundJournal>,
     message: Option<(SharedString, Color)>,
     importing: bool,
+    form: Option<EntryForm>,
+    shows_removed: bool,
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
     task: Task<()>,
     _subscription: Subscription,
+}
+
+/// An entry being corrected, in place of it in the history.
+struct EntryForm {
+    id: String,
+    kind: EventKind,
+    pattern: Entity<Editor>,
+    day: Entity<Editor>,
+    situation: Entity<Editor>,
+    why_here: Entity<Editor>,
+    place: Entity<Editor>,
+    error: Option<SharedString>,
+}
+
+impl EntryForm {
+    fn new(event: &JournalEvent, window: &mut Window, cx: &mut App) -> Self {
+        let mut field = |text: String, max_lines: usize| {
+            cx.new(|cx| {
+                let mut editor = if max_lines == 1 {
+                    Editor::single_line(window, cx)
+                } else {
+                    Editor::auto_height(1, max_lines, window, cx)
+                };
+                editor.set_text(text, window, cx);
+                editor
+            })
+        };
+        Self {
+            id: event.id.clone(),
+            kind: event.kind,
+            pattern: field(event.pattern.clone(), 1),
+            day: field(
+                event.day().map(|day| day.to_string()).unwrap_or_default(),
+                1,
+            ),
+            situation: field(event.situation.clone(), 6),
+            why_here: field(event.why_here.clone(), 6),
+            place: field(event.place.clone(), 1),
+            error: None,
+        }
+    }
+
+    fn edit(&self, cx: &App) -> Result<EntryEdit> {
+        let text = |editor: &Entity<Editor>| editor.read(cx).text(cx);
+        let day = text(&self.day);
+        let day = match day.trim() {
+            // Old reviewer misses may have no date.
+            "" if self.kind == EventKind::ReviewerMissed => None,
+            day => Some(
+                day.parse::<NaiveDate>()
+                    .context("Enter the date as YYYY-MM-DD")?,
+            ),
+        };
+        Ok(EntryEdit {
+            pattern: Some(text(&self.pattern)),
+            kind: Some(self.kind),
+            day,
+            repo: None,
+            situation: Some(text(&self.situation)),
+            why_here: Some(text(&self.why_here)),
+            place: Some(text(&self.place)),
+        })
+    }
+}
+
+fn kind_label(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::Seen | EventKind::Asked => "Seen",
+        EventKind::Recalled => "Recalled",
+        EventKind::Forgot => "Missed",
+        EventKind::ReviewerMissed => "Flagged by a reviewer",
+    }
 }
 
 /// Opens the journal, unfolding `pattern` (a [`pattern_key`]) if given.
@@ -78,6 +153,8 @@ impl JournalTab {
             found: Vec::new(),
             message: None,
             importing: false,
+            form: None,
+            shows_removed: false,
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
             task: Task::ready(()),
@@ -135,6 +212,206 @@ impl JournalTab {
             .log_err();
         });
         cx.notify();
+    }
+
+    fn start_editing(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(event) = self.journal.read(cx).entry(id).cloned() else {
+            return;
+        };
+        let form = EntryForm::new(&event, window, cx);
+        window.focus(&form.pattern.focus_handle(cx), cx);
+        self.form = Some(form);
+        cx.notify();
+    }
+
+    fn save_form(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        let edit = match form.edit(cx) {
+            Ok(edit) => edit,
+            Err(error) => {
+                form.error = Some(error.to_string().into());
+                cx.notify();
+                return;
+            }
+        };
+        let id = form.id.clone();
+        let new_key = edit.pattern.as_deref().map(pattern_key);
+        let save = self
+            .journal
+            .update(cx, |journal, cx| journal.edit_entry(&id, edit, cx));
+        cx.spawn(async move |this, cx| {
+            let result = save.await;
+            this.update(cx, |this, cx| {
+                let Some(form) = this.form.as_mut().filter(|form| form.id == id) else {
+                    return;
+                };
+                match result {
+                    Ok(()) => {
+                        this.form = None;
+                        // Keep it in view if it moved to another pattern.
+                        this.expanded.extend(new_key);
+                    }
+                    Err(error) => form.error = Some(format!("{error:#}").into()),
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn set_removed(&mut self, id: String, removed: bool, cx: &mut Context<Self>) {
+        if self.form.as_ref().is_some_and(|form| form.id == id) {
+            self.form = None;
+        }
+        let save = self
+            .journal
+            .update(cx, |journal, cx| journal.set_removed(&[id], removed, cx));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = save.await {
+                this.update(cx, |this, cx| {
+                    this.message = Some((format!("{error:#}").into(), Color::Error));
+                    cx.notify();
+                })
+                .log_err();
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_form(&self, form: &EntryForm, cx: &Context<Self>) -> gpui::AnyElement {
+        let colors = cx.theme().colors();
+        let field = |label: &'static str, editor: &Entity<Editor>| {
+            v_flex()
+                .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(colors.border)
+                        .child(editor.clone()),
+                )
+        };
+        v_flex()
+            .my_1()
+            .p_2()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(colors.border)
+            .child(field("Pattern", &form.pattern))
+            .child(
+                h_flex().gap_1().flex_wrap().children(
+                    [
+                        EventKind::Seen,
+                        EventKind::Recalled,
+                        EventKind::Forgot,
+                        EventKind::ReviewerMissed,
+                    ]
+                    .map(|kind| {
+                        Button::new(("journal-form-kind", kind as usize), kind_label(kind))
+                            .label_size(LabelSize::Small)
+                            .when(form.kind == kind, |button| {
+                                button.style(ButtonStyle::Filled)
+                            })
+                            .when(form.kind != kind, |button| button.color(Color::Muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(form) = &mut this.form {
+                                    form.kind = kind;
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+                ),
+            )
+            .child(field("Date", &form.day))
+            .child(field("Situation", &form.situation))
+            .child(field("Why it matters there", &form.why_here))
+            .child(field("Where", &form.place))
+            .children(
+                form.error
+                    .clone()
+                    .map(|error| Label::new(error).size(LabelSize::Small).color(Color::Error)),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("journal-form-save", "Save")
+                            .style(ButtonStyle::Filled)
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_form(cx))),
+                    )
+                    .child(
+                        Button::new("journal-form-cancel", "Cancel")
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.form = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_removed(&self, repo: &str, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let journal = self.journal.read(cx);
+        let mut removed = journal
+            .entries(true)
+            .filter(|event| event.repo.eq_ignore_ascii_case(repo))
+            .collect::<Vec<_>>();
+        if removed.is_empty() {
+            return None;
+        }
+        removed.sort_by_key(|event| std::cmp::Reverse(event.removed_at));
+        let rows = removed
+            .iter()
+            .filter(|_| self.shows_removed)
+            .map(|event| {
+                let id = event.id.clone();
+                let mut facts = kind_label(event.kind).to_string();
+                if let Some(date) = event.date() {
+                    facts.push_str(&format!(" {}", format_day(date)));
+                }
+                h_flex()
+                    .pl_6()
+                    .gap_1()
+                    .child(Label::new(event.pattern.clone()).size(LabelSize::Small))
+                    .child(Label::new(facts).size(LabelSize::Small).color(Color::Muted))
+                    .child(
+                        Button::new(format!("journal-restore-{id}"), "Restore")
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_removed(id.clone(), false, cx)
+                            })),
+                    )
+            })
+            .collect::<Vec<_>>();
+        Some(
+            v_flex()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Disclosure::new("journal-removed", self.shows_removed).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.shows_removed = !this.shows_removed;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            Label::new(format!("Removed ({})", removed.len())).color(Color::Muted),
+                        ),
+                )
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     fn render_header(&self, repo: &str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -327,7 +604,7 @@ impl JournalTab {
         &self,
         pattern: &PatternSummary,
         repo: &str,
-        cx: &App,
+        cx: &Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         pattern
             .events
@@ -335,13 +612,10 @@ impl JournalTab {
             .rev()
             .filter(|event| event.repo.eq_ignore_ascii_case(repo))
             .map(|event| {
-                let what = match event.kind {
-                    EventKind::Seen | EventKind::Asked => "Seen",
-                    EventKind::Recalled => "Recalled",
-                    EventKind::Forgot => "Missed",
-                    EventKind::ReviewerMissed => "Flagged by a reviewer",
-                };
-                let mut line = what.to_string();
+                if let Some(form) = self.form.as_ref().filter(|form| form.id == event.id) {
+                    return self.render_form(form, cx);
+                }
+                let mut line = kind_label(event.kind).to_string();
                 if let Some(date) = event.date() {
                     line.push_str(&format!(" {}", format_day(date)));
                 }
@@ -350,7 +624,37 @@ impl JournalTab {
                 }
                 let paths = place_paths(&event.place);
                 v_flex()
-                    .child(div().text_ui_sm(cx).child(line))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(div().min_w_0().text_ui_sm(cx).child(line))
+                            .child(
+                                IconButton::new(
+                                    format!("journal-edit-{}", event.id),
+                                    IconName::Pencil,
+                                )
+                                .icon_size(IconSize::XSmall)
+                                .icon_color(Color::Muted)
+                                .tooltip(Tooltip::text("Edit Entry"))
+                                .on_click(cx.listener({
+                                    let id = event.id.clone();
+                                    move |this, _, window, cx| this.start_editing(&id, window, cx)
+                                })),
+                            )
+                            .child(
+                                IconButton::new(
+                                    format!("journal-remove-{}", event.id),
+                                    IconName::Trash,
+                                )
+                                .icon_size(IconSize::XSmall)
+                                .icon_color(Color::Muted)
+                                .tooltip(Tooltip::text("Remove Entry"))
+                                .on_click(cx.listener({
+                                    let id = event.id.clone();
+                                    move |this, _, _, cx| this.set_removed(id.clone(), true, cx)
+                                })),
+                            ),
+                    )
                     .when(!event.why_here.is_empty(), |this| {
                         this.child(
                             div()
@@ -440,6 +744,7 @@ impl Render for JournalTab {
                     ),
             );
         }
+        content = content.children(self.render_removed(&repo, cx));
         if elsewhere > 0 {
             content = content.child(
                 Label::new(match elsewhere {

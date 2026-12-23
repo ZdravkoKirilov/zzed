@@ -41,6 +41,7 @@ use project::Project;
 use project::context_server_store::ContextServerConfiguration;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use settings::SettingsStore;
 use util::ResultExt as _;
 use util::process::Child;
 use workspace::{MultiWorkspace, Workspace};
@@ -49,6 +50,7 @@ use super::{ZzedThreadTabRegistry, add_tab, installed_agents};
 use crate::agent_panel::AgentPanel;
 use crate::conversation_view::ThreadView;
 use crate::thread_metadata_store::ThreadMetadataStore;
+use crate::zzed_pattern_journal::pattern_journal_enabled;
 use crate::zzed_thread_reference::{thread_reference_link, thread_transcript};
 use crate::{Agent, AgentInitialContent, ConversationView};
 
@@ -110,11 +112,16 @@ pub(super) fn init(cx: &mut App) {
         server.add_tool(zzed_review_tools::ShowReviewCodeTool(state.clone()));
         server.add_tool(zzed_journal_tools::JournalTopicsTool(state.clone()));
         server.add_tool(zzed_journal_tools::JournalNoteTool(state.clone()));
+        server.add_tool(zzed_journal_tools::JournalEntriesTool(state.clone()));
+        server.add_tool(zzed_journal_tools::JournalEditTool(state.clone()));
+        server.add_tool(zzed_journal_tools::JournalRemoveTool(state.clone()));
+        let server = Rc::new(server);
         let socket_path = server.socket_path().to_path_buf();
         let host = SessionServer { socket_path, state };
         cx.update(|cx| {
             cx.set_global(ZzedSessionMcpServerGlobal(Rc::new(host)));
-            cx.set_global(ZzedToolServerGlobal(Rc::new(server)));
+            zzed_journal_tools::follow_setting(server.clone(), cx);
+            cx.set_global(ZzedToolServerGlobal(server));
         });
         anyhow::Ok(())
     })
@@ -218,7 +225,9 @@ impl ZzedSessionMcpServer for SessionServer {
             command: ContextServerCommand {
                 path,
                 args,
-                env: None,
+                env: (!pattern_journal_enabled(cx)).then(|| {
+                    HashMap::from_iter([(askpass::PATTERN_JOURNAL_OFF_ENV.into(), "1".into())])
+                }),
                 timeout: None,
             },
             remote,

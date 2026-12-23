@@ -33,7 +33,7 @@ Every agent gets built-in tools to work with your other chats. An agent can list
 ### Learning design patterns
 
 - **Notes while you work.** When an agent writes a plan or reviews a diff and spots a design pattern you're learning, it adds a short card to the chat: the situation, what goes wrong without the pattern, and an example in your repository. When a pattern is due for a recall, the card asks you for its name first.
-- **Pattern journal.** The graduation cap in the status bar opens the patterns met in this repository, grouped into due, learning and solid. Click **Discuss in…** to talk one through with an agent. The journal can import the file of the `zk-mentor` or `pattern-mentor` skill. You can turn the notes off there.
+- **Pattern journal.** The graduation cap in the status bar opens the patterns met in this repository, grouped into due, learning and solid. Click **Discuss in…** to talk one through with an agent. You can edit, remove and restore entries there, or ask an agent to. The journal can import the file of the `zk-mentor` or `pattern-mentor` skill. You can turn the notes off there, or the whole feature with the `agent.pattern_journal` setting, which keeps the history.
 
 ### Git and pull requests
 

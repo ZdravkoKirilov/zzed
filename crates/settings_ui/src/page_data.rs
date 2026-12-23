@@ -9615,6 +9615,30 @@ fn ai_page(cx: &App) -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
+            // Zzed: turns the pattern journal off.
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Pattern Journal",
+                description: "Whether agents teach you design patterns while you work, with notes in the chat and a journal in the status bar. Turning it off keeps the journal's history.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.pattern_journal"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent
+                            .as_ref()?
+                            .pattern_journal
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent
+                            .get_or_insert_default()
+                            .pattern_journal = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Use Modifier To Send",
                 description: "Whether to always use cmd-enter (or ctrl-enter on Linux or Windows) to send messages.",

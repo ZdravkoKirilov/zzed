@@ -291,6 +291,51 @@ async fn test_zzed_review_prompts_go_to_the_chosen_thread(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+async fn test_zzed_discuss_a_pattern(cx: &mut TestAppContext) {
+    let (panel, mut cx) = setup_panel(cx).await;
+    cx.update(|_, cx| zzed_thread_tab::init(cx));
+    let workspace = panel
+        .read_with(&cx, |panel, _| panel.workspace.upgrade())
+        .expect("workspace");
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.add_panel(panel.clone(), window, cx);
+    });
+    open_thread_with_custom_connection(&panel, StubAgentConnection::new(), &mut cx);
+    let choices = cx.read(editor::zzed_explain::explain_choices);
+    let discuss = |thread: Option<&str>, cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |workspace, window, cx| {
+            let thread = thread.map(str::to_string);
+            crate::zzed_pattern_journal::discuss_pattern(workspace, "Saga", thread, window, cx)
+        });
+        cx.run_until_parked();
+    };
+
+    discuss(Some("panel"), &mut cx);
+    let text = panel.read_with(&cx, |panel, cx| {
+        let view = panel.active_conversation_view().expect("view").read(cx);
+        let thread = view.active_thread().expect("loaded thread").read(cx);
+        thread.message_editor.read(cx).text(cx)
+    });
+    assert!(
+        text.starts_with("I'm learning the design pattern \"Saga\""),
+        "{text}"
+    );
+
+    let count_tabs = |cx: &VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| workspace.items(cx).count())
+    };
+    let tabs = count_tabs(&cx);
+    discuss(None, &mut cx);
+    assert_eq!(count_tabs(&cx), tabs + 1);
+    let after = cx.read(editor::zzed_explain::explain_choices);
+    assert_eq!(
+        (after.style, after.answer_in),
+        (choices.style, choices.answer_in),
+        "discussing doesn't change where explanations go"
+    );
+}
+
+#[gpui::test]
 async fn test_zzed_explain_in_chat_fills_in_the_prompt(cx: &mut TestAppContext) {
     let (panel, mut cx) = setup_panel(cx).await;
     cx.update(|_, cx| zzed_thread_tab::init(cx));

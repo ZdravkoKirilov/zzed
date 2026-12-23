@@ -40,6 +40,8 @@ pub struct McpServer {
 
 struct RegisteredTool {
     tool: Tool,
+    /// Zzed: left out of the tool list.
+    zzed_hidden: bool,
     handler: ToolHandler,
 }
 
@@ -101,6 +103,7 @@ impl McpServer {
         );
 
         let registered_tool = RegisteredTool {
+            zzed_hidden: false,
             tool: Tool {
                 name: T::NAME.into(),
                 title: None,
@@ -198,8 +201,20 @@ impl McpServer {
         self.tools
             .borrow()
             .values()
+            .filter(|registered| !registered.zzed_hidden)
             .map(|registered| registered.tool.clone())
             .collect()
+    }
+
+    /// Zzed: hides tools from chats that start from now on, or shows them again.
+    /// Chats that already know them can still call them.
+    pub fn zzed_set_hidden(&self, names: &[&'static str], hidden: bool) {
+        let mut tools = self.tools.borrow_mut();
+        for name in names {
+            if let Some(registered) = tools.get_mut(name) {
+                registered.zzed_hidden = hidden;
+            }
+        }
     }
 
     /// Zzed: calls a tool on behalf of the thread `caller`.
@@ -290,7 +305,12 @@ impl McpServer {
         outgoing_tx: &UnboundedSender<String>,
     ) {
         let response = ListToolsResponse {
-            tools: tools.borrow().values().map(|t| t.tool.clone()).collect(),
+            tools: tools
+                .borrow()
+                .values()
+                .filter(|t| !t.zzed_hidden) // Zzed
+                .map(|t| t.tool.clone())
+                .collect(),
             next_cursor: None,
             meta: None,
         };

@@ -14,4 +14,6 @@ When a reviewer (a person or a bot) of the user's pull request names one of the 
 
 If the user answers a due note in the chat, tell them whether they're right, and that the card's buttons record it.
 
+The user may ask you to correct the journal. Find the entries with `journal_entries`, then use `journal_edit` or `journal_remove`. Without being asked, change only an entry you logged yourself in this chat, and only if it's wrong.
+
 Notes never change what you build. This replaces the `zk-mentor` and `pattern-mentor` skills in this app: don't load them, don't read or write their journal files, and don't write their notes as text. The repository's own `SHAPES.md` and `OVERLAY.md` of those skills, if there are any, are still worth reading for local examples.

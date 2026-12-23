@@ -2,13 +2,13 @@
 //! hides its name until the user has had a guess.
 
 use acp_thread::{ToolCall, ToolCallStatus};
-use editor::zzed_explain::{ExplainAnswerIn, ExplainCode};
-use git_ui::zzed_review_view::ZzedAgentThreads;
+use git_ui::zzed_review_view::{ZzedAgentThreads, ZzedAskAgent};
 use gpui::{AnyElement, WeakEntity};
 use serde::Deserialize;
 use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
 
 use super::*;
+use crate::agent_panel::zzed_thread_tab::{ask_agent, zzed_explain::explain_in_side_tab};
 use crate::conversation_view::open_link;
 
 /// What the agent passed to `journal_note`; see `zzed_journal_tools`.
@@ -23,6 +23,9 @@ struct Note {
     #[serde(default)]
     line: Option<u32>,
 }
+
+/// Precedes the entry's id in the tool's answer.
+pub(crate) const LOGGED_ENTRY: &str = "Journal entry ";
 
 enum CardState {
     Shown,
@@ -60,21 +63,29 @@ pub(crate) fn render_note_card(
     if !matches!(tool_call.status(), ToolCallStatus::Completed) || !is_note_call(tool_call, cx) {
         return None;
     }
-    let note = serde_json::from_value::<Note>(tool_call.raw_input.clone()?).ok()?;
+    if !pattern_journal_enabled(cx) {
+        return Some(gpui::Empty.into_any_element());
+    }
+    let mut note = serde_json::from_value::<Note>(tool_call.raw_input.clone()?).ok()?;
     let journal = PatternJournal::try_global(cx)?;
-    let state = card_state(journal.read(cx), &note);
+    let entry = logged_entry(tool_call, journal.read(cx));
+    if entry.is_some_and(|entry| !entry.is_active()) {
+        return Some(muted_line("Note removed from your journal".into()));
+    }
+    // The entry may have been corrected since.
+    if let Some(entry) = entry {
+        note.pattern = entry.pattern.clone();
+        note.situation = entry.situation.clone();
+        note.why_here = entry.why_here.clone();
+        note.file = (!entry.place.is_empty()).then(|| entry.place.clone());
+        note.line = None;
+    }
+    let state = card_state(journal.read(cx), entry, &note);
     if let CardState::Resting = state {
-        return Some(
-            div()
-                .mx_5()
-                .my_1()
-                .child(
-                    Label::new(format!("Pattern: {} (in your journal)", note.pattern))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .into_any_element(),
-        );
+        return Some(muted_line(format!(
+            "Pattern: {} (in your journal)",
+            note.pattern
+        )));
     }
 
     let id = tool_call.id.0.clone();
@@ -91,7 +102,7 @@ pub(crate) fn render_note_card(
     });
     let result = match &state {
         CardState::Answered(EventKind::Recalled) => Some(("You knew it", Color::Success)),
-        CardState::Answered(_) => Some(("Missed it", Color::Warning)),
+        CardState::Answered(EventKind::Forgot) => Some(("Missed it", Color::Warning)),
         _ => None,
     };
 
@@ -205,13 +216,29 @@ pub(crate) fn render_note_card(
     )
 }
 
-fn card_state(journal: &PatternJournal, note: &Note) -> CardState {
-    let Some(event) = journal.note_event(&note.pattern, &note.situation) else {
+fn muted_line(text: String) -> AnyElement {
+    div()
+        .mx_5()
+        .my_1()
+        .child(Label::new(text).size(LabelSize::Small).color(Color::Muted))
+        .into_any_element()
+}
+
+/// The entry that `journal_note` told the agent it logged.
+fn logged_entry<'a>(tool_call: &ToolCall, journal: &'a PatternJournal) -> Option<&'a JournalEvent> {
+    let output = tool_call.raw_output.as_ref()?.to_string();
+    let (_, id) = output.split_once(LOGGED_ENTRY)?;
+    journal.entry(id.get(..36)?)
+}
+
+fn card_state(journal: &PatternJournal, entry: Option<&JournalEvent>, note: &Note) -> CardState {
+    let event = entry.or_else(|| journal.note_event(&note.pattern, &note.situation));
+    let Some(event) = event else {
         let key = pattern_key(&note.pattern);
         let is_known = journal
             .events
             .iter()
-            .any(|event| pattern_key(&event.pattern) == key);
+            .any(|event| event.is_active() && pattern_key(&event.pattern) == key);
         return if is_known {
             CardState::Resting
         } else {
@@ -263,23 +290,26 @@ pub(super) fn discuss_menu(
                 .map(|(workspace, threads)| (threads.0)(&workspace, cx))
                 .unwrap_or_default();
             let pattern = pattern.clone();
+            let workspace = workspace.clone();
             Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                let discuss = move |answer_in, thread: Option<String>| {
-                    let scope = discuss_prompt(&pattern);
+                let discuss = move |thread: Option<String>| {
+                    let pattern = pattern.clone();
+                    let workspace = workspace.clone();
                     move |window: &mut Window, cx: &mut App| {
-                        window.dispatch_action(
-                            Box::new(ExplainCode {
-                                style: None,
-                                answer_in: Some(answer_in),
-                                scope: Some(scope.clone()),
-                                thread: thread.clone(),
-                            }),
-                            cx,
-                        );
+                        let pattern = pattern.clone();
+                        let workspace = workspace.clone();
+                        let thread = thread.clone();
+                        // Once the menu has closed, which moves the focus.
+                        window.defer(cx, move |window, cx| {
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    discuss_pattern(workspace, &pattern, thread, window, cx)
+                                })
+                                .log_err();
+                        });
                     }
                 };
-                let mut menu =
-                    menu.entry("Side Tab", None, discuss(ExplainAnswerIn::SideTab, None));
+                let mut menu = menu.entry("Side Tab", None, discuss(None));
                 if !threads.is_empty() {
                     menu = menu.separator();
                 }
@@ -287,12 +317,30 @@ pub(super) fn discuss_menu(
                     menu = menu.entry(
                         thread.title.clone(),
                         None,
-                        discuss(ExplainAnswerIn::Chat, Some(thread.key.to_string())),
+                        discuss(Some(thread.key.to_string())),
                     );
                 }
                 menu
             }))
         })
+}
+
+/// Asks in a side tab, or fills in the prompt of the chat `thread` names. Not
+/// `ExplainCode`, which would remember the choice as the one for explanations.
+pub(crate) fn discuss_pattern(
+    workspace: &mut Workspace,
+    pattern: &str,
+    thread: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let prompt = discuss_prompt(pattern);
+    if thread.is_some() {
+        ask_agent(workspace, &ZzedAskAgent { prompt, thread }, window, cx);
+    } else {
+        let title = SharedString::from(format!("Discuss: {pattern}"));
+        explain_in_side_tab(workspace, Some(title), prompt, None, window, cx);
+    }
 }
 
 fn discuss_prompt(pattern: &str) -> String {

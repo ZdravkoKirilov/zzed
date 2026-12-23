@@ -305,6 +305,12 @@ pub struct AgentSettingsContent {
     /// When not specified, the new chat gets the earlier thread's condensed
     /// transcript instead of a summary.
     pub handoff_summary_model: Option<LanguageModelSelection>,
+    /// Zzed: whether agents teach you design patterns while you work, with notes
+    /// in the chat and a journal in the status bar. Turning it off keeps the
+    /// journal's history.
+    ///
+    /// Default: true
+    pub pattern_journal: Option<bool>,
     /// Zzed: extra styles for "Explain", listed after the built-in ones.
     pub explain_styles: Option<Vec<ExplainStyleContent>>,
     /// Model to use for context compaction (`/compact` and auto-compaction).

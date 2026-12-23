@@ -7,10 +7,9 @@ pub fn zzed_mcp_bridge(socket: &str, caller: &str) {
     use std::process::exit;
     use std::time::{Duration, Instant};
 
-    if let Err(error) =
-        crate::zzed_pattern_skill::install_pattern_skill(util::paths::home_dir().as_path())
-    {
-        eprintln!("Error installing the pattern journal skill: {error}");
+    let is_on = std::env::var_os(crate::PATTERN_JOURNAL_OFF_ENV).is_none();
+    if let Err(error) = crate::update_pattern_skill(util::paths::home_dir().as_path(), is_on) {
+        eprintln!("Error updating the pattern journal skill: {error}");
     }
 
     // Over SSH the socket is a reverse forward that may still be starting.

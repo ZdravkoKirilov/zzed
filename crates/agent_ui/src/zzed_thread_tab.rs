@@ -100,7 +100,8 @@ mod zzed_thread_target;
 #[path = "zzed_coordination.rs"]
 mod zzed_coordination;
 #[cfg(test)]
-pub(crate) use zzed_thread_target::{agent_threads, ask_agent};
+pub(crate) use zzed_thread_target::agent_threads;
+pub(crate) use zzed_thread_target::ask_agent;
 pub(crate) use zzed_thread_target::{current_thread_title, route_selection_to_last_focused_tab};
 
 const PANEL_WAIT_INTERVAL: Duration = Duration::from_millis(100);

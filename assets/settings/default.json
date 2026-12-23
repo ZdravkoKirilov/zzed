@@ -1427,6 +1427,11 @@
     //
     // Default: true
     "cancel_generation_on_terminal_stop": true,
+    // Zzed: whether agents teach you design patterns while you work, with notes in the chat
+    // and a journal in the status bar. Turning it off keeps the journal's history.
+    //
+    // Default: true
+    "pattern_journal": true,
     // Whether to always use cmd-enter (or ctrl-enter on Linux or Windows) to send messages in the agent panel.
     //
     // Default: false

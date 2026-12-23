@@ -2,8 +2,6 @@
 //! this repository is due.
 
 use gpui::{Entity, Subscription, WeakEntity, Window};
-use project::DisableAiSettings;
-use settings::Settings as _;
 use ui::{ButtonLike, Indicator, Tooltip, prelude::*};
 
 use super::*;
@@ -34,7 +32,7 @@ impl Render for PatternJournalStatusItem {
         let Some(journal) = self
             .journal
             .as_ref()
-            .filter(|_| !DisableAiSettings::get_global(cx).disable_ai)
+            .filter(|_| pattern_journal_enabled(cx))
         else {
             return div().into_any_element();
         };
