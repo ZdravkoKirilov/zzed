@@ -5,6 +5,8 @@ mod zzed_refresh;
 mod zzed_section_diff_stats;
 // Zzed: the branch's GitHub pull request, its checks and merge actions.
 pub mod zzed_pull_request;
+// Zzed: image files open as images, not as a text diff.
+mod zzed_image_diff;
 
 use git_ui_core::askpass_modal::AskPassModal;
 pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};
@@ -18,7 +20,6 @@ use crate::commit_modal::CommitModal;
 use crate::commit_tooltip::{CommitAvatar, CommitTooltip};
 use crate::commit_view::CommitView;
 use crate::git_panel_settings::GitPanelScrollbarAccessor;
-use crate::image_diff_view::ImageDiffView;
 use crate::project_diff::{Diff, ProjectDiff};
 use crate::remote_output::{self, RemoteAction, SuccessMessage};
 use crate::solo_diff_view::SoloDiffView;
@@ -3023,19 +3024,7 @@ impl GitPanel {
             let target =
                 Self::diff_target_for_section(self.section_for_entry_index(selected_index));
 
-            if ImageDiffView::is_image_entry(&self.project, git_repo, &entry.repo_path, cx) {
-                let diff_base = match target {
-                    DiffTarget::Uncommitted => DiffBase::Head,
-                    DiffTarget::Staged => DiffBase::Staged,
-                    DiffTarget::Unstaged => DiffBase::Index,
-                };
-                let repository = git_repo.clone();
-                let repo_path = entry.repo_path.clone();
-                workspace.update(cx, |workspace, cx| {
-                    ImageDiffView::open_or_focus(
-                        repository, repo_path, diff_base, workspace, window, cx,
-                    );
-                });
+            if self.zzed_open_image_diff(git_repo, &entry.repo_path, target, window, cx) {
                 self.focus_handle.focus(window, cx);
                 return Some(());
             }
@@ -3090,21 +3079,8 @@ impl GitPanel {
         };
 
         for (entry, section) in self.effective_file_rows() {
-            if ImageDiffView::is_image_entry(&self.project, &repository, &entry.repo_path, cx) {
-                let diff_base = Self::diff_base_for_section(section);
-                let repository = repository.clone();
-                self.workspace
-                    .update(cx, |workspace, cx| {
-                        ImageDiffView::open_or_focus(
-                            repository,
-                            entry.repo_path,
-                            diff_base,
-                            workspace,
-                            window,
-                            cx,
-                        );
-                    })
-                    .log_err();
+            let target = Self::diff_target_for_section(section);
+            if self.zzed_open_image_diff(&repository, &entry.repo_path, target, window, cx) {
                 continue;
             }
             SoloDiffView::open_or_focus(
@@ -17180,7 +17156,10 @@ mod tests {
             .expect("changes header should be rendered");
         // Zzed: the refresh button can wrap the header onto a second row, so aim at the
         // first row rather than the header's vertical center.
-        let trigger_point = gpui::point(header_bounds.left() + px(16.), header_bounds.top() + px(12.));
+        let trigger_point = gpui::point(
+            header_bounds.left() + px(16.),
+            header_bounds.top() + px(12.),
+        );
         cx.simulate_click(trigger_point, Modifiers::none());
         draw_panel_frames(cx);
         panel.update_in(cx, |panel, window, _| {

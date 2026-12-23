@@ -7,6 +7,9 @@ use gpui::{
 use itertools::Itertools as _;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+// Zzed: the open-in-tab and synced-from-another-device badges.
+mod zzed_badges;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AgentThreadStatus {
     #[default]
@@ -638,36 +641,12 @@ impl RenderOnce for ThreadItem {
                                     .color(Color::Muted),
                             )
                         })
-                        .when(open_in_tab, |this| {
-                            this.when(has_timestamp || has_diff_stats, |this| {
-                                this.child(dot_separator())
-                            })
-                            .child(
-                                div()
-                                    .id("open-in-tab")
-                                    .flex_shrink_0()
-                                    .child(
-                                        Icon::new(IconName::Tab)
-                                            .size(IconSize::XSmall)
-                                            .color(Color::Muted),
-                                    )
-                                    .tooltip(Tooltip::text("Open in a tab")),
-                            )
-                        })
                         // Zzed
-                        .when(self.zzed_in_cloud, |this| {
-                            this.child(
-                                div()
-                                    .id("in-cloud")
-                                    .flex_shrink_0()
-                                    .child(
-                                        Icon::new(IconName::CloudDownload)
-                                            .size(IconSize::XSmall)
-                                            .color(Color::Muted),
-                                    )
-                                    .tooltip(Tooltip::text("Synced from another device")),
-                            )
-                        }),
+                        .children(zzed_badges::render(
+                            open_in_tab,
+                            self.zzed_in_cloud,
+                            (has_timestamp || has_diff_stats).then(dot_separator),
+                        )),
                 )
             })
             .when(show_tooltip, |this| {

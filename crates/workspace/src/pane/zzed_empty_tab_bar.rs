@@ -1,5 +1,10 @@
+use std::rc::Rc;
+
+use gpui::{App, Context, WeakEntity, Window};
+use ui::ContextMenu;
+
 use super::Pane;
-use gpui::Context;
+use crate::Workspace;
 
 impl Pane {
     pub(super) fn has_tab_bar(&self, cx: &Context<Self>) -> bool {
@@ -125,3 +130,11 @@ mod tests {
         other_pane.update(cx, |pane, cx| assert!(!pane.shows_empty_tab_bar(cx)));
     }
 }
+
+/// Extra entries for the tab bar's "+" menu, registered by crates that
+/// `workspace` can't depend on (agent_ui).
+pub struct ZzedNewItemMenuExtension(
+    pub Rc<dyn Fn(ContextMenu, &WeakEntity<Workspace>, &mut Window, &mut App) -> ContextMenu>,
+);
+
+impl gpui::Global for ZzedNewItemMenuExtension {}

@@ -7,7 +7,11 @@ use gpui::{App, Context, Entity, Global, IntoElement};
 use ui::{IconButton, IconName, IconSize, Tooltip, prelude::*};
 use workspace::{PathList, ProjectGroupKey, Workspace};
 
-use crate::{ActiveEntry, Sidebar, workspace_path_list};
+use std::sync::Arc;
+
+use agent_ui::thread_metadata_store::ThreadMetadata;
+
+use crate::{ActiveEntry, Sidebar, ThreadEntry, workspace_path_list};
 
 /// "Show all threads" is stored as a dismissable flag in the key-value store:
 /// present means all threads, absent means the current checkout only.
@@ -87,6 +91,30 @@ pub(crate) fn keeps(
         None => true,
         Some(current_checkout) => is_active || folder_paths == current_checkout,
     }
+}
+
+/// Zzed's changes to a project group's thread list: adds sessions synced from
+/// other devices, then drops ephemeral tab threads and, unless "show all" is
+/// on, other checkouts' threads.
+pub(crate) fn adjust_threads(
+    threads: &mut Vec<Arc<ThreadEntry>>,
+    group_key: &ProjectGroupKey,
+    current_checkout: Option<&PathList>,
+    active_entry: Option<&ActiveEntry>,
+    make_thread_entry: impl Fn(&ThreadMetadata) -> Arc<ThreadEntry>,
+    cx: &App,
+) {
+    for row in agent_ui::zzed_cloud_sync::cloud_threads(group_key, cx) {
+        threads.push(make_thread_entry(&row));
+    }
+    threads.retain(|thread| {
+        !agent_ui::zzed_thread_tab::is_ephemeral(thread.metadata.thread_id, cx)
+            && keeps(
+                current_checkout,
+                thread.metadata.folder_paths(),
+                is_active_thread(active_entry, &thread.metadata.thread_id),
+            )
+    });
 }
 
 pub(crate) fn is_active_thread(

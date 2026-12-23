@@ -1956,25 +1956,15 @@ impl Sidebar {
                     }
                 }
 
-                // Zzed: sessions synced from other devices.
-                for row in agent_ui::zzed_cloud_sync::cloud_threads(group_key, cx) {
-                    let workspace = resolve_workspace(row.folder_paths());
-                    threads.push(make_thread_entry(row, workspace));
-                }
-
-                // Zzed: only the current checkout's threads, unless "show all" is on,
-                // and never ephemeral tab threads.
-                threads.retain(|thread| {
-                    !agent_ui::zzed_thread_tab::is_ephemeral(thread.metadata.thread_id, cx)
-                        && zzed_worktree_filter::keeps(
-                            zzed_current_checkout.as_ref(),
-                            thread.metadata.folder_paths(),
-                            zzed_worktree_filter::is_active_thread(
-                                self.active_entry.as_ref(),
-                                &thread.metadata.thread_id,
-                            ),
-                        )
-                });
+                // Zzed: synced sessions in, other checkouts' and ephemeral tab threads out.
+                zzed_worktree_filter::adjust_threads(
+                    &mut threads,
+                    group_key,
+                    zzed_current_checkout.as_ref(),
+                    self.active_entry.as_ref(),
+                    |row| make_thread_entry(row.clone(), resolve_workspace(row.folder_paths())),
+                    cx,
+                );
 
                 for thread in &mut threads {
                     if thread.draft.is_none() {

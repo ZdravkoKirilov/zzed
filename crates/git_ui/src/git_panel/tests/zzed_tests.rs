@@ -1,4 +1,5 @@
 use super::*;
+use crate::image_diff_view::ImageDiffView;
 
 #[gpui::test]
 async fn test_open_diff_for_image_opens_image_diff(cx: &mut TestAppContext) {

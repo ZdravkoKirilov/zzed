@@ -57,6 +57,7 @@ use util::{
 
 // Zzed: keeps the tab bar, and its "+" menu, on panes without tabs.
 mod zzed_empty_tab_bar;
+pub use zzed_empty_tab_bar::ZzedNewItemMenuExtension;
 
 /// A selected entry in e.g. project panel.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -4325,14 +4326,6 @@ impl Pane {
         self.zoom_out_on_close = zoom_out_on_close;
     }
 }
-
-/// Zzed: extra entries for the tab bar's "+" menu, registered by crates that
-/// `workspace` can't depend on (agent_ui).
-pub struct ZzedNewItemMenuExtension(
-    pub Rc<dyn Fn(ContextMenu, &WeakEntity<Workspace>, &mut Window, &mut App) -> ContextMenu>,
-);
-
-impl gpui::Global for ZzedNewItemMenuExtension {}
 
 fn default_render_tab_bar_buttons(
     pane: &mut Pane,

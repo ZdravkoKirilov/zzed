@@ -7,6 +7,12 @@ use settings_content::RemoteServerBuild;
 
 #[derive(Clone, Copy, Debug, RegisterSetting)]
 pub struct RemoteServerBuildSettings {
+    // Only builds that compile the remote server from source read it; release builds
+    // download the server instead.
+    #[cfg_attr(
+        not(any(debug_assertions, feature = "build-remote-server-binary")),
+        allow(dead_code)
+    )]
     pub build: RemoteServerBuild,
 }
 
