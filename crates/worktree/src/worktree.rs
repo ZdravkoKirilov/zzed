@@ -1,5 +1,6 @@
 mod ignore;
 mod worktree_settings;
+mod zzed_linked_worktrees; // Zzed: notice linked worktrees added or removed on Linux.
 
 use ::ignore::gitignore::{Gitignore, GitignoreBuilder};
 use anyhow::{Context as _, Result, anyhow};
@@ -3820,6 +3821,7 @@ async fn watch_git_dir_subdirectories(git_dir_abs_path: &Path, fs: &dyn Fs, watc
     }
 
     watch_dir_tree(git_dir_abs_path.join(REFS_DIR), fs, watcher).await;
+    zzed_linked_worktrees::watch_linked_worktrees_dir(git_dir_abs_path, fs, watcher).await; // Zzed
 }
 
 async fn watch_delta_source_inputs(
@@ -5153,6 +5155,14 @@ impl BackgroundScanner {
                         continue;
                     }
 
+                    zzed_linked_worktrees::watch_if_linked_worktrees_dir_created(
+                        event.kind,
+                        &path_in_git_dir,
+                        &dot_git_abs_path,
+                        self.fs.as_ref(),
+                        self.watcher.as_ref(),
+                    )
+                    .await; // Zzed
                     if !dot_git_abs_paths.contains(&dot_git_abs_path) {
                         log::debug!(
                             "detected update within git repo at {dot_git_abs_path:?}: {abs_path:?}"
