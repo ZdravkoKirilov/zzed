@@ -5,6 +5,51 @@
 
 Zzed is a personal fork of [Zed](https://github.com/zed-industries/zed) built around working with coding agents. Its code lives on the `zzed` branch. The original Zed README starts [further down](#zed).
 
+## What Zzed adds to Zed
+
+These work with any agent you run in Zed, such as Claude Code, Codex or Droid, unless a line says otherwise. Most also work in SSH and WSL projects.
+
+### Agent chats
+
+- **Chats as tabs.** Open a chat as an editor tab, next to your code. Start one from the tab bar's **+** menu, or move an open chat between a tab and the agent panel. You can rename a tab, or make its chat ephemeral so that closing the tab deletes it.
+- **Continue in New Chat.** Hand a chat over to a new one, with the same agent or another. The new chat gets the transcript, or a summary written by a model you choose.
+- **Fork from any turn.** The fork button at the end of a turn starts a new chat with the history up to that point, in any agent.
+- **Mention other chats.** Type `@` and pick a thread from the same worktree to give an agent that chat's transcript. **Copy Thread Reference** does the same by copy and paste.
+- **Reply to a selection.** Select part of an agent's answer and press `cmd-'` (`ctrl-'` on Windows and Linux) to quote it with your comment. You can collect several quotes before you send.
+- **Add code to the right chat.** The editor's right-click menu names the chat your selection will go to, and lets you pick another open one.
+- **Easier long chats.** Marks along the right edge jump to each of your prompts. Long tool output is cut to a preview. Screenshots show inline, file paths are clickable, and running subagents are listed above the message box.
+
+### Agents working together
+
+Every agent gets built-in tools to work with your other chats. An agent can list and read open chats, message them and wait for their replies. It can also start a new chat with the agent, model and reasoning effort it chooses, in a new git worktree if needed.
+
+### Reviewing changes
+
+- **Keep or reject any agent's edits.** Zed's review bar also covers agents that write files to disk themselves, including edits they make with shell commands. Files deleted by a shell command aren't shown.
+- **Review a diff like a pull request.** Mark files as **Viewed** to fold them, hide tests, or choose which files to show. Your progress is saved, and a file is unmarked when its diff changes. If the branch has an open GitHub pull request, the marks sync with GitHub.
+- **Let an agent guide the review.** Ask an agent to show only the files behind one idea, split the diff into chapters with notes, or point at specific lines.
+- **Image diffs.** Click a changed image in the git panel to see the old and new versions side by side.
+
+### Git and pull requests
+
+- **Pull request status.** The git panel and the status bar show the branch's GitHub pull request and its CI checks. From there you can merge, turn on auto-merge, update the branch or mark a draft as ready.
+- **Refresh button.** Rescan the repository from the git panel when a change made outside the editor doesn't show up.
+- **Line counts.** The Staged and Unstaged headers each show their added and removed lines.
+
+The pull request features need the [GitHub CLI](https://cli.github.com), signed in on your machine or on the project's SSH or WSL host.
+
+### Worktrees in the sidebar
+
+- **Only the current worktree's chats.** The sidebar hides chats from other worktrees and projects. A button in its bottom bar shows them all.
+- **Worktree list.** Your other projects and worktrees are listed below the chats. A spinner marks the ones where an agent is working, and a dot marks the ones with a finished chat you haven't seen or an agent waiting for you.
+
+### Usage and sync
+
+- **Subscription usage.** The status bar shows how close you are to your Claude, ChatGPT, Droid or Muse Code limits. Click it for the details. Droid needs a Factory API key.
+- **Chats on all your devices.** Sync chats through your own [Turso](https://turso.tech) database, encrypted before they leave your device. A chat whose agent can't load it on the current device opens as a read-only transcript. Sync is off until you run `zzed: configure cloud sync` from the command palette.
+
+## Install
+
 | Where you want to run it | How to get it |
 |---|---|
 | Windows, including projects in WSL | [Download the installer](#windows-and-wsl) |
@@ -38,7 +83,7 @@ cd zzed
 cargo build --release -p zed --features remote/build-remote-server-binary --config 'profile.release.package.feature_flags.debug-assertions=true'
 ```
 
-A plain `cargo build --release` leaves out two things. The `--features` option lets Zzed build the server for WSL and SSH connections. The `--config` option turns on the beta agent features, such as "Fork from here".
+A plain `cargo build --release` leaves out two things. The `--features` option lets Zzed build the server for WSL and SSH connections. The `--config` option turns on the beta agent features, such as forking a chat within the same agent's session.
 
 Run it with its own settings and data folder:
 
