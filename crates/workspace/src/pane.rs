@@ -55,6 +55,9 @@ use util::{
     serde::default_true, truncate_and_remove_front,
 };
 
+// Zzed: keeps the tab bar, and its "+" menu, on panes without tabs.
+mod zzed_empty_tab_bar;
+
 /// A selected entry in e.g. project panel.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SelectedEntry {
@@ -4336,7 +4339,11 @@ fn default_render_tab_bar_buttons(
     window: &mut Window,
     cx: &mut Context<Pane>,
 ) -> (Option<AnyElement>, Option<AnyElement>) {
-    if !pane.has_focus(window, cx) && !pane.context_menu_focused(window, cx) {
+    // Zzed: an empty pane keeps its buttons without focus, or its tab bar would be blank.
+    if !pane.has_focus(window, cx)
+        && !pane.context_menu_focused(window, cx)
+        && !pane.shows_empty_tab_bar(cx)
+    {
         return (None, None);
     }
     let (can_clone, can_split_move) = match pane.active_item() {
@@ -4413,6 +4420,8 @@ fn default_render_tab_bar_buttons(
             let zoomed = pane.is_zoomed();
             IconButton::new("toggle_zoom", IconName::Maximize)
                 .icon_size(IconSize::Small)
+                // Zzed: zooming in does nothing without tabs.
+                .disabled(!zoomed && pane.items_len() == 0)
                 .toggle_state(zoomed)
                 .selected_icon(IconName::Minimize)
                 .on_click(cx.listener(|pane, _, window, cx| {
@@ -4622,7 +4631,8 @@ impl Render for Pane {
                     cx.propagate();
                 }
             }))
-            .when(self.active_item().is_some() && display_tab_bar, |pane| {
+            // Zzed: empty center panes keep their tab bar.
+            .when(self.has_tab_bar(cx) && display_tab_bar, |pane| {
                 pane.child((self.render_tab_bar.clone())(self, window, cx))
             })
             .child({
