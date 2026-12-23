@@ -3,7 +3,8 @@
 //! Numbers come from `acp_thread::zzed_quota`, which agents fill. Droid doesn't
 //! report quota over ACP yet, so this file also reads Factory's limits, and
 //! ChatGPT's limits through Codex's sign-in, for people who use their ChatGPT
-//! plan from Droid and rarely open Codex.
+//! plan from Droid and rarely open Codex, and asks Muse for its usage, which it
+//! otherwise reports only at the end of a turn.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,7 +40,12 @@ const DROID_AGENT: &str = "factory-droid";
 const DROID_CORE_POOL: &str = "core";
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CHATGPT_AGENT: &str = "chatgpt";
-const CODEX_TIMEOUT: Duration = Duration::from_secs(20);
+const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
+const MUSE_AGENT: &str = "muse";
+/// Muse allows one fresh reading per minute, and each one makes a request to
+/// Meta, so it isn't asked on every poll.
+const MUSE_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const MUSE_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const WARNING_PERCENT: f64 = 80.;
 const CRITICAL_PERCENT: f64 = 95.;
 
@@ -49,7 +55,7 @@ const SUBSCRIPTIONS: [(&str, &str); 4] = [
     ("Claude", "Open a Claude thread to see usage"),
     ("ChatGPT", "Sign in to Codex once to see usage"),
     ("Droid", "Add a Factory API key to see usage"),
-    ("Muse Code", "Send a message in a Muse thread to see usage"),
+    ("Muse Code", "Sign in to Muse Code to see usage"),
 ];
 
 fn subscription_name(agent: &str) -> SharedString {
@@ -78,6 +84,9 @@ struct QuotaTracker {
     factory_task: Task<()>,
     chatgpt_error: Option<SharedString>,
     chatgpt_task: Task<()>,
+    muse_error: Option<SharedString>,
+    muse_task: Task<()>,
+    muse_refreshed_at: Option<std::time::Instant>,
     save_task: Task<()>,
     _poll: Task<()>,
     _subscription: Subscription,
@@ -121,7 +130,7 @@ impl QuotaTracker {
             cx.notify();
         });
         let poll = cx.spawn(async move |this, cx| {
-            while this.update(cx, |this, cx| this.refresh(cx)).is_ok() {
+            while this.update(cx, |this, cx| this.refresh(false, cx)).is_ok() {
                 cx.background_executor().timer(POLL_INTERVAL).await;
             }
         });
@@ -131,19 +140,62 @@ impl QuotaTracker {
             factory_task: Task::ready(()),
             chatgpt_error: None,
             chatgpt_task: Task::ready(()),
+            muse_error: None,
+            muse_task: Task::ready(()),
+            muse_refreshed_at: None,
             save_task: Task::ready(()),
             _poll: poll,
             _subscription: subscription,
         }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    /// `asked` is true when the user opened the panel or pressed refresh, which
+    /// also asks Muse unless it was asked within the last minute.
+    fn refresh(&mut self, asked: bool, cx: &mut Context<Self>) {
         if DisableAiSettings::get_global(cx).disable_ai {
             return;
         }
         crate::zzed_thread_reference::refresh_quota(cx);
         self.refresh_factory(cx);
         self.refresh_chatgpt(cx);
+        let muse_interval = if asked {
+            MUSE_MIN_INTERVAL
+        } else {
+            MUSE_REFRESH_INTERVAL
+        };
+        if self
+            .muse_refreshed_at
+            .is_none_or(|refreshed_at| refreshed_at.elapsed() >= muse_interval)
+        {
+            self.refresh_muse(cx);
+        }
+    }
+
+    fn refresh_muse(&mut self, cx: &mut Context<Self>) {
+        self.muse_refreshed_at = Some(std::time::Instant::now());
+        let executor = cx.background_executor().clone();
+        self.muse_task = cx.spawn(async move |this, cx| {
+            let result = read_muse_usage(executor).await;
+            this.update(cx, |this, cx| {
+                this.muse_error = match result {
+                    Ok(None) => None,
+                    Ok(Some(usage)) => {
+                        let recorded = acp_thread::zzed_quota::record_muse_subscription_usage(
+                            &AgentId::new(MUSE_AGENT),
+                            &usage,
+                            cx,
+                        );
+                        (!recorded).then(|| "Muse Code sent usage in an unknown format".into())
+                    }
+                    Err(error) => {
+                        log::warn!("Failed to read Muse Code usage: {error:#}");
+                        Some(format!("{error}").into())
+                    }
+                };
+                cx.notify();
+            })
+            .log_err();
+        });
     }
 
     fn refresh_chatgpt(&mut self, cx: &mut Context<Self>) {
@@ -522,21 +574,47 @@ async fn codex_rate_limits(
     codex: PathBuf,
     executor: BackgroundExecutor,
 ) -> Result<Vec<acp::QuotaPool>> {
-    let mut child = util::command::new_command(&codex)
-        .arg("app-server")
+    let mut command = util::command::new_command(&codex);
+    command.arg("app-server");
+    let message = json_rpc_answer(
+        command,
+        vec![
+            serde_json::json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "zzed", "title": "Zzed", "version": env!("CARGO_PKG_VERSION")}}}),
+            serde_json::json!({"method": "initialized"}),
+            serde_json::json!({"id": 2, "method": "account/rateLimits/read"}),
+        ],
+        2,
+        executor,
+    )
+    .await
+    .context("Codex couldn't read the limits")?;
+    let response: CodexResponse =
+        serde_json::from_value(message).context("Codex sent limits in an unknown format")?;
+    if let Some(error) = response.error {
+        bail!("Codex couldn't read the limits: {}", error.message);
+    }
+    let result = response.result.context("Codex sent no limits")?;
+    chatgpt_pools(result.rate_limits)
+}
+
+/// Starts a program that speaks JSON-RPC over stdin and stdout, sends the
+/// requests and returns the message that answers `answer_id`. The program is
+/// stopped when this returns.
+async fn json_rpc_answer(
+    mut command: util::command::Command,
+    requests: Vec<serde_json::Value>,
+    answer_id: u64,
+    executor: BackgroundExecutor,
+) -> Result<serde_json::Value> {
+    let mut child = command
         .stdin(util::command::Stdio::piped())
         .stdout(util::command::Stdio::piped())
         .stderr(util::command::Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .context("Couldn't start Codex")?;
-    let mut stdin = child.stdin.take().context("Couldn't write to Codex")?;
-    let stdout = child.stdout.take().context("Couldn't read from Codex")?;
-    let requests = [
-        serde_json::json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "zzed", "title": "Zzed", "version": env!("CARGO_PKG_VERSION")}}}),
-        serde_json::json!({"method": "initialized"}),
-        serde_json::json!({"id": 2, "method": "account/rateLimits/read"}),
-    ];
+        .context("couldn't start it")?;
+    let mut stdin = child.stdin.take().context("couldn't write to it")?;
+    let stdout = child.stdout.take().context("couldn't read from it")?;
     for request in requests {
         stdin.write_all(format!("{request}\n").as_bytes()).await?;
     }
@@ -548,26 +626,94 @@ async fn codex_rate_limits(
             let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
                 continue;
             };
-            if message.get("id") != Some(&serde_json::json!(2)) {
-                continue;
+            if message.get("method").is_none()
+                && message.get("id") == Some(&serde_json::json!(answer_id))
+            {
+                return Ok(message);
             }
-            let response: CodexResponse = serde_json::from_value(message)
-                .context("Codex sent limits in an unknown format")?;
-            if let Some(error) = response.error {
-                bail!("Codex couldn't read the limits: {}", error.message);
-            }
-            let result = response.result.context("Codex sent no limits")?;
-            return chatgpt_pools(result.rate_limits);
         }
-        bail!("Codex stopped before sending the limits")
+        bail!("it stopped before answering")
     };
-    let mut timeout = executor.timer(CODEX_TIMEOUT).fuse();
+    let mut timeout = executor.timer(PROCESS_TIMEOUT).fuse();
     let answer = answer.fuse();
     futures::pin_mut!(answer);
     futures::select_biased! {
         answer = answer => answer,
-        _ = timeout => bail!("Codex didn't send the limits in time"),
+        _ = timeout => bail!("it didn't answer in time"),
     }
+}
+
+/// Muse's launcher, which keeps its sign-in with the system keychain. On WSL or
+/// a remote host it may be signed in too, but the account is the same.
+fn find_muse_binary() -> Option<PathBuf> {
+    // Tests mustn't ask the real account for a reading.
+    if cfg!(test) {
+        return None;
+    }
+    let muse = paths::home_dir().join(".local").join("bin").join("muse");
+    muse.is_file().then_some(muse)
+}
+
+#[derive(Deserialize)]
+struct MuseResponse {
+    result: Option<MuseRefreshResult>,
+    error: Option<MuseError>,
+}
+
+#[derive(Deserialize)]
+struct MuseRefreshResult {
+    usage: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct MuseError {
+    message: String,
+    data: Option<MuseErrorData>,
+}
+
+#[derive(Deserialize)]
+struct MuseErrorData {
+    kind: Option<String>,
+}
+
+/// Asks Muse for a fresh usage reading. That makes no model call: Muse fetches
+/// the subscription's existing key, and the answer carries the usage. Muse
+/// itself reports usage only when a turn ends, so a long turn leaves it stale.
+/// `None` when Muse isn't installed or signed in here.
+async fn read_muse_usage(executor: BackgroundExecutor) -> Result<Option<serde_json::Value>> {
+    let Some(muse) = executor.spawn(async move { find_muse_binary() }).await else {
+        return Ok(None);
+    };
+    let mut command = util::command::new_command(&muse);
+    command
+        .arg("serve")
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .current_dir(paths::home_dir());
+    let message = json_rpc_answer(
+        command,
+        vec![
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {"experimentalApi": true}, "clientInfo": {"name": "zzed", "version": env!("CARGO_PKG_VERSION")}}}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "usage/refresh"}),
+        ],
+        2,
+        executor,
+    )
+    .await
+    .context("Muse Code couldn't read its usage")?;
+    let response: MuseResponse =
+        serde_json::from_value(message).context("Muse Code sent usage in an unknown format")?;
+    if let Some(error) = response.error {
+        let kind = error.data.and_then(|data| data.kind);
+        return match kind.as_deref() {
+            Some("usageRefreshUnavailable") => Ok(None),
+            _ => Err(anyhow::anyhow!(
+                "Muse Code couldn't read its usage: {}",
+                error.message
+            )),
+        };
+    }
+    Ok(response.result.and_then(|result| result.usage))
 }
 
 fn chatgpt_pools(limits: CodexRateLimits) -> Result<Vec<acp::QuotaPool>> {
@@ -810,7 +956,7 @@ impl Render for QuotaStatusItem {
             .anchor(Anchor::BottomRight)
             .menu(move |window, cx| {
                 let tracker = tracker.clone();
-                tracker.update(cx, |tracker, cx| tracker.refresh(cx));
+                tracker.update(cx, |tracker, cx| tracker.refresh(true, cx));
                 Some(cx.new(|cx| QuotaPanel::new(tracker, window, cx)))
             })
             .into_any_element()
@@ -972,7 +1118,14 @@ impl QuotaPanel {
             .read(cx)
             .chatgpt_error
             .clone()
-            .filter(|_| usage.name == "ChatGPT");
+            .filter(|_| usage.name == "ChatGPT")
+            .or_else(|| {
+                self.tracker
+                    .read(cx)
+                    .muse_error
+                    .clone()
+                    .filter(|_| usage.name == "Muse Code")
+            });
         let has_factory_key = is_droid && matches!(factory, FactoryState::Ready);
         let needs_key = is_droid && !has_factory_key;
         let age = usage.snapshot.as_ref().map(|snapshot| {
@@ -1132,7 +1285,8 @@ impl Render for QuotaPanel {
                             .icon_size(IconSize::Small)
                             .tooltip(Tooltip::text("Refresh"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.tracker.update(cx, |tracker, cx| tracker.refresh(cx))
+                                this.tracker
+                                    .update(cx, |tracker, cx| tracker.refresh(true, cx))
                             })),
                     ),
             )

@@ -109,6 +109,20 @@ pub(crate) fn record_muse_usage(agent: &AgentId, meta: Option<&acp::Meta>, cx: &
     QuotaStore::global(cx).update(cx, |store, cx| store.record(agent, pools, observed_at, cx));
 }
 
+/// Records the `usage` member of Muse's own `usage/read` or `usage/refresh`
+/// answer, which has the same shape. Returns whether it could be read.
+pub fn record_muse_subscription_usage(
+    agent: &AgentId,
+    usage: &serde_json::Value,
+    cx: &mut App,
+) -> bool {
+    let Some((pools, observed_at)) = muse_usage_quota(usage) else {
+        return false;
+    };
+    QuotaStore::global(cx).update(cx, |store, cx| store.record(agent, pools, observed_at, cx));
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MuseUsage {
@@ -126,7 +140,10 @@ struct MuseWindow {
 }
 
 fn muse_quota(meta: &acp::Meta) -> Option<(Vec<acp::QuotaPool>, DateTime<Utc>)> {
-    let usage = meta.get("muse")?.get("subscriptionUsage")?.get("usage")?;
+    muse_usage_quota(meta.get("muse")?.get("subscriptionUsage")?.get("usage")?)
+}
+
+fn muse_usage_quota(usage: &serde_json::Value) -> Option<(Vec<acp::QuotaPool>, DateTime<Utc>)> {
     let usage = MuseUsage::deserialize(usage).ok()?;
     let meter = |id: &'static str, window: &MuseWindow, length: String| {
         acp::QuotaMeter::new(id)
