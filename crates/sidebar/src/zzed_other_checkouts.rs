@@ -1,14 +1,18 @@
 //! Zzed: notices agent threads that finish or wait on the user in a workspace
 //! other than the active one, and lists this window's projects and worktrees
-//! below the current checkout's threads, last opened first and with the current
-//! one marked, so the user can switch to another with a click.
+//! below the current checkout's threads, with the current one marked, so the
+//! user can switch to another with a click. The list starts last opened first,
+//! then keeps its order: rows that show up later go at the end of their group.
 
 use std::{
     cmp::Reverse,
     path::{Path, PathBuf},
 };
 
-use util::{ResultExt as _, paths::PathExt};
+use util::{
+    ResultExt as _,
+    paths::{PathExt, PathStyle},
+};
 
 use agent_client_protocol::v2::schema as acp;
 use chrono::{DateTime, Utc};
@@ -21,7 +25,7 @@ use ui::{
     prelude::*,
 };
 use workspace::{
-    MultiWorkspace, PathList, SerializedWorkspaceLocation, Workspace, WorkspaceDb,
+    MultiWorkspace, PathList, ProjectGroupKey, SerializedWorkspaceLocation, Workspace, WorkspaceDb,
     WorktreeAttention,
 };
 use zed_actions::SwitchWorktree;
@@ -69,6 +73,12 @@ pub(crate) struct AttentionTracker {
     current_checkout: Option<CheckoutKey>,
     open_count: u64,
     load_last_opened_task: Option<Task<()>>,
+    /// Set once the earlier sessions' times are in, which is when the order is
+    /// first remembered.
+    last_opened_loaded: bool,
+    /// The order rows keep once listed, so switching or late rows don't move them.
+    project_order: Vec<ProjectGroupKey>,
+    checkout_order: HashMap<ProjectGroupKey, Vec<CheckoutKey>>,
 }
 
 impl AttentionTracker {
@@ -86,6 +96,23 @@ impl AttentionTracker {
         self.last_opened
             .insert(key.clone(), LastOpened::InThisSession(self.open_count));
         self.current_checkout = Some(key);
+    }
+
+    fn remember_order(&mut self, multi_workspace: &MultiWorkspace, cx: &App) {
+        if !self.last_opened_loaded {
+            return;
+        }
+        for project in other_projects(multi_workspace, self, cx) {
+            if !self.project_order.contains(&project.key) {
+                self.project_order.push(project.key.clone());
+            }
+            let order = self.checkout_order.entry(project.key).or_default();
+            for checkout in project.checkouts {
+                if !order.contains(&checkout.key) {
+                    order.push(checkout.key);
+                }
+            }
+        }
     }
 
     /// Updates from the live threads of every workspace in the window. The
@@ -134,6 +161,7 @@ impl AttentionTracker {
         self.previous_statuses = statuses;
         self.unread = unread;
         self.busy = busy;
+        self.remember_order(multi_workspace, cx);
         attention
     }
 }
@@ -151,13 +179,11 @@ impl Sidebar {
         let fs = workspace.read(cx).app_state().fs.clone();
         let db = WorkspaceDb::global(cx);
         self.zzed_attention.load_last_opened_task = Some(cx.spawn(async move |this, cx| {
-            let Some(recent_workspaces) = db
+            let recent_workspaces = db
                 .recent_project_workspaces_ungrouped(fs.as_ref())
                 .await
                 .log_err()
-            else {
-                return;
-            };
+                .unwrap_or_default();
             this.update(cx, |this, cx| {
                 for recent in recent_workspaces {
                     let host = match &recent.location {
@@ -168,6 +194,11 @@ impl Sidebar {
                     let opened = LastOpened::BeforeThisSession(recent.timestamp);
                     let entry = this.zzed_attention.last_opened.entry(key).or_insert(opened);
                     *entry = (*entry).max(opened);
+                }
+                this.zzed_attention.last_opened_loaded = true;
+                if let Some(multi_workspace) = this.multi_workspace.upgrade() {
+                    this.zzed_attention
+                        .remember_order(multi_workspace.read(cx), cx);
                 }
                 cx.notify();
             })
@@ -259,6 +290,7 @@ enum CheckoutTarget {
 }
 
 struct OtherCheckout {
+    key: CheckoutKey,
     name: SharedString,
     branch: Option<SharedString>,
     paths: SharedString,
@@ -270,6 +302,7 @@ struct OtherCheckout {
 }
 
 struct OtherProject {
+    key: ProjectGroupKey,
     name: SharedString,
     checkouts: Vec<OtherCheckout>,
 }
@@ -283,36 +316,82 @@ fn display_paths(paths: &[PathBuf]) -> SharedString {
         .into()
 }
 
-fn path_name(path: &Path) -> SharedString {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
-        .into()
+/// Names a checkout that isn't open the way the open ones are named: "main", or
+/// the worktree's short name. Worktrees are often kept as `<name>/<repository>`,
+/// so the folder name alone would name them all after the repository.
+fn closed_checkout_name(
+    main_path: Option<&Path>,
+    path: &Path,
+    path_style: PathStyle,
+) -> SharedString {
+    if main_path == Some(path) {
+        return "main".into();
+    }
+    main_path
+        .and_then(|main_path| project::linked_worktree_short_name(main_path, path, path_style))
+        .or_else(|| {
+            path_style
+                .file_name(path)
+                .map(|name| name.to_string_lossy().into_owned().into())
+        })
+        .unwrap_or_else(|| path.to_string_lossy().into_owned().into())
 }
 
-fn branch_by_path(workspaces: &[Entity<Workspace>], cx: &App) -> HashMap<PathBuf, SharedString> {
-    let mut branch_by_path = HashMap::default();
+/// The checkouts an open workspace shows: the repository folder holding each of
+/// its folders. A workspace opened on a subfolder of a worktree is that worktree.
+fn open_checkout_paths(workspace: &Entity<Workspace>, cx: &App) -> Vec<PathList> {
+    let project = workspace.read(cx).project().read(cx);
+    let path_style = project.path_style(cx);
+    let snapshots = project
+        .repositories(cx)
+        .values()
+        .map(|repository| repository.read(cx).snapshot())
+        .collect::<Vec<_>>();
+    workspace
+        .read(cx)
+        .root_paths(cx)
+        .iter()
+        .filter_map(|root_path| {
+            let checkout_path = snapshots
+                .iter()
+                .map(|snapshot| &snapshot.work_directory_abs_path)
+                .filter(|work_directory| path_style.starts_with(root_path, work_directory))
+                .max_by_key(|work_directory| work_directory.as_os_str().len())?;
+            Some(PathList::new(&[checkout_path.to_path_buf()]))
+        })
+        .collect()
+}
+
+/// Branches by checkout, with the host, since a local and a remote project in
+/// one window can have checkouts at the same path.
+fn branch_by_checkout(
+    workspaces: &[Entity<Workspace>],
+    cx: &App,
+) -> HashMap<CheckoutKey, SharedString> {
+    let mut branch_by_checkout = HashMap::default();
     for workspace in workspaces {
         let project = workspace.read(cx).project().read(cx);
+        let host = project.remote_connection_options(cx);
+        let key = |path: &Path| CheckoutKey::new(host, PathList::new(&[path.to_path_buf()]));
         for repository in project.repositories(cx).values() {
             let snapshot = repository.read(cx).snapshot();
             if let Some(branch) = &snapshot.branch {
-                branch_by_path.insert(
-                    snapshot.work_directory_abs_path.to_path_buf(),
+                branch_by_checkout.insert(
+                    key(&snapshot.work_directory_abs_path),
                     SharedString::from(branch.name().to_string()),
                 );
             }
             for linked_worktree in snapshot.linked_worktrees() {
                 if let Some(branch) = linked_worktree.branch_name() {
-                    branch_by_path.insert(
-                        linked_worktree.path.clone(),
+                    branch_by_checkout.insert(
+                        key(&linked_worktree.path),
                         SharedString::from(branch.to_string()),
                     );
                 }
             }
         }
     }
-    branch_by_path
+    branch_by_checkout
 }
 
 fn other_projects(
@@ -322,7 +401,7 @@ fn other_projects(
 ) -> Vec<OtherProject> {
     let active_workspace = multi_workspace.workspace();
     let workspaces = multi_workspace.workspaces().cloned().collect::<Vec<_>>();
-    let branch_by_path = branch_by_path(&workspaces, cx);
+    let branch_by_checkout = branch_by_checkout(&workspaces, cx);
     let path_detail_map = std::collections::HashMap::new();
 
     let mut projects = Vec::new();
@@ -342,22 +421,21 @@ fn other_projects(
             first_workspace.clone()
         };
 
-        let last_opened = |paths: &PathList| {
-            let key = CheckoutKey::new(group.key.host(), paths.clone());
-            tracker.last_opened.get(&key).copied()
-        };
+        let checkout_key = |paths: &PathList| CheckoutKey::new(group.key.host(), paths.clone());
+        let last_opened = |paths: &PathList| tracker.last_opened.get(&checkout_key(paths)).copied();
         let mut seen_paths: HashSet<PathList> = HashSet::default();
         let mut checkouts = Vec::new();
         for workspace in &open_workspaces {
             let paths = workspace_path_list(workspace, cx);
             seen_paths.insert(paths.clone());
+            seen_paths.extend(open_checkout_paths(workspace, cx));
             let name = workspace_menu_worktree_labels(workspace, cx)
                 .iter()
                 .map(|label| label.text())
                 .collect::<Vec<_>>()
                 .join(" • ");
             let branch = match paths.paths() {
-                [path] => branch_by_path.get(path).cloned(),
+                [_] => branch_by_checkout.get(&checkout_key(&paths)).cloned(),
                 _ => None,
             };
             checkouts.push(OtherCheckout {
@@ -365,6 +443,7 @@ fn other_projects(
                 branch,
                 paths: display_paths(paths.paths()),
                 attention: multi_workspace.worktree_attention(workspace),
+                key: checkout_key(&paths),
                 is_busy: tracker.busy.contains(&workspace.entity_id()),
                 is_current: workspace == active_workspace,
                 last_opened: last_opened(&paths),
@@ -372,10 +451,13 @@ fn other_projects(
             });
         }
 
+        let path_style = source.read(cx).project().read(cx).path_style(cx);
+        let main_path = match group.key.path_list().paths() {
+            [main_path] => Some(main_path.clone()),
+            _ => None,
+        };
         let mut closed_paths = Vec::new();
-        if let [main_path] = group.key.path_list().paths() {
-            closed_paths.push(main_path.clone());
-        }
+        closed_paths.extend(main_path.clone());
         closed_paths.extend(
             linked_worktree_path_lists_for_workspaces(&open_workspaces, cx)
                 .into_iter()
@@ -387,10 +469,11 @@ fn other_projects(
                 continue;
             }
             checkouts.push(OtherCheckout {
-                name: path_name(&path),
-                branch: branch_by_path.get(&path).cloned(),
+                name: closed_checkout_name(main_path.as_deref(), &path, path_style),
+                branch: branch_by_checkout.get(&checkout_key(&paths)).cloned(),
                 paths: display_paths(std::slice::from_ref(&path)),
                 attention: None,
+                key: checkout_key(&paths),
                 is_busy: false,
                 is_current: false,
                 last_opened: last_opened(&paths),
@@ -412,7 +495,11 @@ fn other_projects(
                 .cmp(&recency(b))
                 .then_with(|| a.name.cmp(&b.name))
         });
+        if let Some(order) = tracker.checkout_order.get(&group.key) {
+            checkouts.sort_by_key(|checkout| remembered_position(order, &checkout.key));
+        }
         projects.push(OtherProject {
+            key: group.key.clone(),
             name: group.key.display_name(&path_detail_map),
             checkouts,
         });
@@ -427,7 +514,17 @@ fn other_projects(
                 .map(|checkout| (checkout.is_current, checkout.last_opened)),
         )
     });
+    projects.sort_by_key(|project| remembered_position(&tracker.project_order, &project.key));
     projects
+}
+
+/// Rows already listed keep their place; new ones go after them, in the order
+/// they came (the sorts are stable).
+fn remembered_position<T: PartialEq>(order: &[T], key: &T) -> usize {
+    order
+        .iter()
+        .position(|remembered| remembered == key)
+        .unwrap_or(order.len())
 }
 
 fn open_checkout(target: &CheckoutTarget, name: SharedString, window: &mut Window, cx: &mut App) {
@@ -585,6 +682,7 @@ mod tests {
     use fs::FakeFs;
     use gpui::{TestAppContext, VisualTestContext};
     use settings::SettingsStore;
+    use std::sync::Arc;
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -612,32 +710,55 @@ mod tests {
         assert!(Some(earlier) > None);
     }
 
+    fn linked_worktree(name: &str) -> git::repository::Worktree {
+        git::repository::Worktree {
+            path: PathBuf::from(format!("/{name}")),
+            ref_name: Some(format!("refs/heads/{name}").into()),
+            sha: "aaa".into(),
+            is_main: false,
+            is_bare: false,
+        }
+    }
+
+    fn listed(
+        sidebar: &Entity<Sidebar>,
+        multi_workspace: &Entity<MultiWorkspace>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        sidebar.read_with(cx, |sidebar, cx| {
+            other_projects(multi_workspace.read(cx), &sidebar.zzed_attention, cx)
+                .into_iter()
+                .map(|project| {
+                    let checkouts = project
+                        .checkouts
+                        .into_iter()
+                        .map(|checkout| {
+                            let marker = if checkout.is_current { "*" } else { "" };
+                            format!("{marker}{}", checkout.name)
+                        })
+                        .collect::<Vec<_>>();
+                    format!("{}: {}", project.name, checkouts.join(", "))
+                })
+                .collect()
+        })
+    }
+
     #[gpui::test]
-    async fn test_checkouts_are_listed_by_last_opened(cx: &mut TestAppContext) {
+    async fn test_order_stays_fixed_once_listed(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree("/alpha", serde_json::json!({ ".git": {}, "src": {} }))
             .await;
         fs.insert_tree("/beta", serde_json::json!({ ".git": {}, "src": {} }))
             .await;
-        for name in ["never-opened", "wt-one", "wt-two"] {
-            fs.add_linked_worktree_for_repo(
-                Path::new("/alpha/.git"),
-                false,
-                git::repository::Worktree {
-                    path: PathBuf::from(format!("/{name}")),
-                    ref_name: Some(format!("refs/heads/{name}").into()),
-                    sha: "aaa".into(),
-                    is_main: false,
-                    is_bare: false,
-                },
-            )
-            .await;
+        for name in ["wt-one", "wt-two"] {
+            fs.add_linked_worktree_for_repo(Path::new("/alpha/.git"), false, linked_worktree(name))
+                .await;
         }
         cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
 
         let mut projects = Vec::new();
-        for path in ["/alpha", "/wt-one", "/wt-two", "/beta"] {
+        for path in ["/alpha", "/wt-two", "/beta"] {
             let project = project::Project::test(fs.clone(), [path.as_ref()], cx).await;
             project
                 .update(cx, |project, cx| project.git_scans_complete(cx))
@@ -655,54 +776,187 @@ mod tests {
             multi_workspace.toggle_sidebar(window, cx);
         });
         cx.run_until_parked();
-        let mut workspaces = vec![
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone()),
-        ];
-        for project in &projects[1..] {
-            workspaces.push(
-                multi_workspace.update_in(cx, |multi_workspace, window, cx| {
-                    multi_workspace.test_add_workspace(project.clone(), window, cx)
-                }),
-            );
-            cx.run_until_parked();
-        }
+        let main_workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        assert_eq!(
+            listed(&sidebar, &multi_workspace, cx),
+            ["alpha: *main, wt-one, wt-two"]
+        );
 
-        let open = |index: usize, cx: &mut VisualTestContext| {
-            multi_workspace.update_in(cx, |multi_workspace, window, cx| {
-                multi_workspace.activate(workspaces[index].clone(), None, window, cx);
+        let open = |project: &Entity<project::Project>, cx: &mut VisualTestContext| {
+            let workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.test_add_workspace(project.clone(), window, cx);
+                multi_workspace.activate(workspace.clone(), None, window, cx);
+                workspace
             });
             cx.run_until_parked();
-            sidebar.read_with(cx, |sidebar, cx| {
-                other_projects(multi_workspace.read(cx), &sidebar.zzed_attention, cx)
-                    .into_iter()
-                    .map(|project| {
-                        let checkouts = project
-                            .checkouts
-                            .into_iter()
-                            .map(|checkout| {
-                                let marker = if checkout.is_current { "*" } else { "" };
-                                format!("{marker}{}", checkout.name)
-                            })
-                            .collect::<Vec<_>>();
-                        format!("{}: {}", project.name, checkouts.join(", "))
-                    })
-                    .collect::<Vec<_>>()
-            })
+            workspace
         };
 
-        open(0, cx);
-        open(3, cx);
+        // Opening a worktree moves only the marker.
+        open(&projects[1], cx);
         assert_eq!(
-            open(1, cx),
-            ["alpha: *wt-one, main, wt-two, never-opened", "beta: main"],
+            listed(&sidebar, &multi_workspace, cx),
+            ["alpha: main, wt-one, *wt-two"]
         );
+
+        // A project opened later goes at the end.
+        open(&projects[2], cx);
         assert_eq!(
-            open(2, cx),
-            ["alpha: *wt-two, wt-one, main, never-opened", "beta: main"],
+            listed(&sidebar, &multi_workspace, cx),
+            ["alpha: main, wt-one, wt-two", "beta: *main"]
         );
+
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.activate(main_workspace.clone(), None, window, cx);
+        });
+        cx.run_until_parked();
         assert_eq!(
-            open(3, cx),
-            ["beta: *main", "alpha: wt-two, wt-one, main, never-opened"],
+            listed(&sidebar, &multi_workspace, cx),
+            ["alpha: *main, wt-one, wt-two", "beta: main"]
+        );
+
+        // A worktree created later goes at the end of its project, though its
+        // name sorts first.
+        fs.add_linked_worktree_for_repo(Path::new("/alpha/.git"), true, linked_worktree("wt-a"))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            listed(&sidebar, &multi_workspace, cx),
+            ["alpha: *main, wt-one, wt-two, wt-a", "beta: main"]
+        );
+    }
+
+    async fn open_window<'a>(
+        paths: &[&str],
+        fs: &Arc<FakeFs>,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<MultiWorkspace>,
+        Entity<Sidebar>,
+        Vec<Entity<project::Project>>,
+        &'a mut VisualTestContext,
+    ) {
+        let mut projects = Vec::new();
+        for path in paths {
+            let project = project::Project::test(fs.clone(), [path.as_ref()], cx).await;
+            project
+                .update(cx, |project, cx| project.git_scans_complete(cx))
+                .await;
+            projects.push(project);
+        }
+        let first_project = projects[0].clone();
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(first_project, window, cx));
+        let sidebar =
+            cx.update(|window, cx| cx.new(|cx| Sidebar::new(multi_workspace.clone(), window, cx)));
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.register_sidebar(sidebar.clone(), cx);
+            multi_workspace.toggle_sidebar(window, cx);
+        });
+        cx.run_until_parked();
+        for project in &projects[1..] {
+            multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+                multi_workspace.test_add_workspace(project.clone(), window, cx);
+            });
+            cx.run_until_parked();
+        }
+        (multi_workspace, sidebar, projects, cx)
+    }
+
+    #[gpui::test]
+    async fn test_closed_worktrees_are_named_like_open_ones(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/alpha", serde_json::json!({ ".git": {}, "src": {} }))
+            .await;
+        for name in ["one", "two"] {
+            let mut worktree = linked_worktree(name);
+            worktree.path = PathBuf::from(format!("/worktrees/alpha/{name}/alpha"));
+            fs.add_linked_worktree_for_repo(Path::new("/alpha/.git"), false, worktree)
+                .await;
+        }
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+        let (multi_workspace, sidebar, _projects, cx) =
+            open_window(&["/worktrees/alpha/one/alpha"], &fs, cx).await;
+        assert_eq!(
+            listed(&sidebar, &multi_workspace, cx),
+            ["alpha: *one, main, two"]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_deleted_worktree_leaves_the_list(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/alpha", serde_json::json!({ ".git": {}, "src": {} }))
+            .await;
+        for name in ["wt-one", "wt-two"] {
+            fs.add_linked_worktree_for_repo(Path::new("/alpha/.git"), false, linked_worktree(name))
+                .await;
+        }
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+        let (multi_workspace, sidebar, projects, cx) =
+            open_window(&["/alpha", "/wt-two"], &fs, cx).await;
+        assert_eq!(
+            listed(&sidebar, &multi_workspace, cx),
+            ["alpha: main, wt-one, *wt-two"]
+        );
+
+        // Deleted from the worktree picker of the other open worktree.
+        let repository = projects[1].read_with(cx, |project, cx| {
+            project.active_repository(cx).expect("a repository")
+        });
+        repository
+            .update(cx, |repository, _| {
+                repository.remove_worktree(PathBuf::from("/wt-one"), true)
+            })
+            .await
+            .expect("the job ran")
+            .expect("the worktree was removed");
+        cx.run_until_parked();
+        assert_eq!(
+            listed(&sidebar, &multi_workspace, cx),
+            ["alpha: main, *wt-two"]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_worktree_deleted_from_the_main_checkout_leaves_the_list(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/alpha", serde_json::json!({ ".git": {}, "src": {} }))
+            .await;
+        for name in ["wt-one", "wt-two"] {
+            fs.add_linked_worktree_for_repo(Path::new("/alpha/.git"), false, linked_worktree(name))
+                .await;
+        }
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+        let (multi_workspace, sidebar, projects, cx) =
+            open_window(&["/alpha", "/wt-two"], &fs, cx).await;
+        assert_eq!(
+            listed(&sidebar, &multi_workspace, cx),
+            ["alpha: main, wt-one, *wt-two"]
+        );
+
+        // Deleted from the main checkout while another worktree is open too.
+        let repository = projects[0].read_with(cx, |project, cx| {
+            project.active_repository(cx).expect("a repository")
+        });
+        repository
+            .update(cx, |repository, _| {
+                repository.remove_worktree(PathBuf::from("/wt-one"), true)
+            })
+            .await
+            .expect("the job ran")
+            .expect("the worktree was removed");
+        cx.run_until_parked();
+        assert_eq!(
+            listed(&sidebar, &multi_workspace, cx),
+            ["alpha: main, *wt-two"]
         );
     }
 }
