@@ -424,6 +424,25 @@ pub fn is_open_in_tab(thread_id: ThreadId, cx: &App) -> bool {
         .is_some_and(|registered| registered.tab.upgrade().is_some())
 }
 
+/// The conversations open as tabs of `workspace`. The agent panel no longer
+/// lists them, so the sidebar asks here to see which of them are working.
+pub fn conversation_views_in_tabs(
+    workspace: &Entity<Workspace>,
+    cx: &App,
+) -> Vec<Entity<ConversationView>> {
+    let Some(registry) = cx.try_global::<ZzedThreadTabRegistry>() else {
+        return Vec::new();
+    };
+    let workspace = workspace.downgrade();
+    registry
+        .tabs
+        .values()
+        .filter(|registered| registered.workspace == workspace)
+        .filter_map(|registered| registered.tab.upgrade())
+        .map(|tab| tab.read(cx).conversation_view.clone())
+        .collect()
+}
+
 /// The sidebar rebuilds when the metadata store notifies. Deferred because
 /// tabs open and close while other entities are being updated.
 fn notify_tabs_changed(cx: &mut App) {
@@ -680,6 +699,20 @@ impl ZzedThreadTab {
                 cx.subscribe(thread, |this, _, event: &AcpThreadEvent, cx| {
                     if matches!(event, AcpThreadEvent::TitleUpdated) {
                         this.refresh(cx);
+                    }
+                    // The sidebar's worktree list shows which worktrees have
+                    // a thread working or waiting, tabs included.
+                    if matches!(
+                        event,
+                        AcpThreadEvent::StatusChanged
+                            | AcpThreadEvent::Stopped { .. }
+                            | AcpThreadEvent::Error
+                            | AcpThreadEvent::ToolAuthorizationRequested(_)
+                            | AcpThreadEvent::ToolAuthorizationReceived(_)
+                            | AcpThreadEvent::ElicitationRequested(_)
+                            | AcpThreadEvent::ElicitationResponded(_)
+                    ) {
+                        notify_tabs_changed(cx);
                     }
                 })
             });

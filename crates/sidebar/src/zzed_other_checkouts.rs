@@ -131,10 +131,12 @@ impl AttentionTracker {
         let mut busy = HashSet::default();
         for workspace in multi_workspace.workspaces() {
             let workspace_id = workspace.entity_id();
-            for info in all_thread_infos_for_workspace(workspace, cx) {
-                let key = (workspace_id, info.session_id.clone());
+            let panel_threads = all_thread_infos_for_workspace(workspace, cx)
+                .map(|info| (info.session_id, info.status));
+            for (session_id, status) in panel_threads.chain(tab_thread_statuses(workspace, cx)) {
+                let key = (workspace_id, session_id);
                 let is_settled = matches!(
-                    info.status,
+                    status,
                     AgentThreadStatus::Completed | AgentThreadStatus::Error
                 );
                 let just_finished = is_settled
@@ -144,7 +146,7 @@ impl AttentionTracker {
                         unread.insert(key.clone());
                         raise(&mut attention, workspace_id, WorktreeAttention::Unread);
                     }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
+                    if status == AgentThreadStatus::WaitingForConfirmation {
                         raise(
                             &mut attention,
                             workspace_id,
@@ -152,10 +154,10 @@ impl AttentionTracker {
                         );
                     }
                 }
-                if info.status == AgentThreadStatus::Running {
+                if status == AgentThreadStatus::Running {
                     busy.insert(workspace_id);
                 }
-                statuses.insert(key, info.status);
+                statuses.insert(key, status);
             }
         }
         self.previous_statuses = statuses;
@@ -205,6 +207,38 @@ impl Sidebar {
             .ok();
         }));
     }
+}
+
+/// Threads open as tabs, which the agent panel doesn't list. Their status is
+/// read the way the sidebar reads the panel's threads.
+fn tab_thread_statuses(
+    workspace: &Entity<Workspace>,
+    cx: &App,
+) -> impl Iterator<Item = (acp::SessionId, AgentThreadStatus)> {
+    agent_ui::zzed_thread_tab::conversation_views_in_tabs(workspace, cx)
+        .into_iter()
+        .filter_map(|conversation_view| {
+            let conversation_view = conversation_view.read(cx);
+            let thread = conversation_view
+                .root_thread_view()?
+                .read(cx)
+                .thread
+                .read(cx);
+            let status = if conversation_view.root_thread_is_waiting_for_input(cx) {
+                AgentThreadStatus::WaitingForConfirmation
+            } else if thread.had_error() {
+                AgentThreadStatus::Error
+            } else {
+                match thread.status() {
+                    acp_thread::ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
+                    acp_thread::ThreadStatus::Generating => AgentThreadStatus::Running,
+                    acp_thread::ThreadStatus::Idle => AgentThreadStatus::Completed,
+                }
+            };
+            Some((thread.session_id().clone(), status))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 fn raise(
@@ -957,6 +991,90 @@ mod tests {
         assert_eq!(
             listed(&sidebar, &multi_workspace, cx),
             ["alpha: main, *wt-two"]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_threads_in_tabs_count_as_busy_and_unread(cx: &mut TestAppContext) {
+        agent_ui::test_support::init_test(cx);
+        cx.update(|cx| {
+            cx.set_global(TestMetadataDbName("ZZED_TAB_THREADS".into()));
+            cx.set_global(TestTerminalMetadataDbName("ZZED_TAB_TERMINALS".into()));
+            ThreadStore::init_global(cx);
+            ThreadMetadataStore::init_global(cx);
+            TerminalThreadMetadataStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/alpha", serde_json::json!({ "src": {} }))
+            .await;
+        fs.insert_tree("/beta", serde_json::json!({ "src": {} }))
+            .await;
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+        let (multi_workspace, sidebar, projects, cx) =
+            open_window(&["/alpha", "/beta"], &fs, cx).await;
+        let (alpha, beta) = multi_workspace.read_with(cx, |multi_workspace, cx| {
+            let workspace_of = |project: &Entity<project::Project>| {
+                multi_workspace
+                    .workspaces()
+                    .find(|workspace| workspace.read(cx).project() == project)
+                    .cloned()
+                    .expect("open")
+            };
+            (workspace_of(&projects[0]), workspace_of(&projects[1]))
+        });
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.activate(alpha.clone(), None, window, cx);
+        });
+        let panel = alpha.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| agent_ui::AgentPanel::test_new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        cx.run_until_parked();
+
+        let connection = acp_thread::StubAgentConnection::new();
+        agent_ui::test_support::open_thread_with_connection(&panel, connection.clone(), cx);
+        agent_ui::test_support::send_message(&panel, cx);
+        let session_id = agent_ui::test_support::active_session_id(&panel, cx);
+        let thread_id = agent_ui::test_support::active_thread_id(&panel, cx);
+        cx.update(|window, cx| {
+            agent_ui::zzed_thread_tab::open_thread_in_tab(&alpha, thread_id, window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(agent_ui::zzed_thread_tab::is_open_in_tab(thread_id, cx));
+            assert!(
+                all_thread_infos_for_workspace(&alpha, cx)
+                    .all(|info| info.session_id != session_id),
+                "the agent panel no longer lists the thread"
+            );
+        });
+
+        let is_busy = |cx: &mut VisualTestContext| {
+            sidebar.read_with(cx, |sidebar, _| {
+                sidebar.zzed_attention.busy.contains(&alpha.entity_id())
+            })
+        };
+        assert!(is_busy(cx), "a working tab thread marks its worktree busy");
+
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.activate(beta.clone(), None, window, cx);
+        });
+        cx.run_until_parked();
+        connection.end_turn(
+            session_id,
+            agent_client_protocol::v1::schema::StopReason::EndTurn,
+        );
+        cx.run_until_parked();
+        assert!(!is_busy(cx));
+        assert_eq!(
+            multi_workspace.read_with(cx, |multi_workspace, _| {
+                multi_workspace.worktree_attention(&alpha)
+            }),
+            Some(WorktreeAttention::Unread),
+            "a tab thread finishing in another worktree asks for attention"
         );
     }
 }
