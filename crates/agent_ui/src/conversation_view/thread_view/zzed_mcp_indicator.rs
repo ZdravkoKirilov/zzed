@@ -1,21 +1,48 @@
-//! Zzed: the plug next to the context usage, with the number of MCP servers that are
-//! connected, and the list it opens.
+//! Zzed: the number of MCP servers that are connected, in the strip above the message
+//! editor, and the list it opens.
 
 use super::*;
 use crate::zzed_mcp_status::{McpAction, McpServer, McpServers, McpStatus, servers_from_zed};
 use agent_servers::McpHelperKind;
 use gpui::DismissEvent;
-use ui::{ButtonLike, PopoverMenu, Switch, ToggleState};
+use ui::{PopoverMenu, Switch, ToggleState};
 
 /// In its own folder because upstream wants an `IconName` for every file in `icons`.
 const PLUG_ICON: &str = "icons/zzed/plug.svg";
 
-pub(super) struct ThreadMcp {
+pub(crate) struct ThreadMcp {
     servers: Entity<McpServers>,
     _subscriptions: [Subscription; 2],
 }
 
 impl ThreadMcp {
+    pub(crate) fn new(
+        servers: Entity<McpServers>,
+        thread: &Entity<AcpThread>,
+        cx: &mut Context<ThreadView>,
+    ) -> Self {
+        let subscriptions = [
+            cx.observe(&servers, |_, _, cx| cx.notify()),
+            cx.subscribe(thread, |this, thread, event, cx| {
+                let Some(mcp) = &this.zzed_mcp else {
+                    return;
+                };
+                let changed = match event {
+                    AcpThreadEvent::Stopped { .. } => ran_mcp_command(thread.read(cx), cx),
+                    AcpThreadEvent::EntryUpdated(entry_ix) => signed_in(thread.read(cx), *entry_ix),
+                    _ => false,
+                };
+                if changed {
+                    mcp.servers.update(cx, |servers, cx| servers.refresh(cx));
+                }
+            }),
+        ];
+        Self {
+            servers,
+            _subscriptions: subscriptions,
+        }
+    }
+
     pub(super) fn servers(&self) -> &Entity<McpServers> {
         &self.servers
     }
@@ -33,26 +60,7 @@ impl ThreadView {
         let directory = thread.work_dirs()?.ordered_paths().next()?.to_path_buf();
         let kind = agent_servers::mcp_helper_kind(&agent, &project, cx)?;
         let servers = McpServers::shared(agent, kind, &project, directory, cx);
-        let subscriptions = [
-            cx.observe(&servers, |_, _, cx| cx.notify()),
-            cx.subscribe(&self.thread, |this, thread, event, cx| {
-                let Some(mcp) = &this.zzed_mcp else {
-                    return;
-                };
-                let changed = match event {
-                    AcpThreadEvent::Stopped { .. } => ran_mcp_command(thread.read(cx), cx),
-                    AcpThreadEvent::EntryUpdated(entry_ix) => signed_in(thread.read(cx), *entry_ix),
-                    _ => false,
-                };
-                if changed {
-                    mcp.servers.update(cx, |servers, cx| servers.refresh(cx));
-                }
-            }),
-        ];
-        self.zzed_mcp = Some(ThreadMcp {
-            servers: servers.clone(),
-            _subscriptions: subscriptions,
-        });
+        self.zzed_mcp = Some(ThreadMcp::new(servers.clone(), &self.thread.clone(), cx));
         Some(servers)
     }
 
@@ -108,47 +116,34 @@ impl ThreadView {
             .read(cx)
             .servers()
             .map(|own| McpSummary::new(own, &servers_from_zed(&project, cx)));
-        let tooltip = summary.as_ref().map_or_else(
-            || SharedString::from("MCP Servers"),
-            |summary| summary.text().into(),
-        );
-        let needs_attention = summary.as_ref().is_some_and(|summary| summary.problems > 0);
+        let label = summary
+            .as_ref()
+            .map_or_else(|| "MCP servers".to_string(), McpSummary::label);
+        let tooltip = summary
+            .as_ref()
+            .map_or_else(|| "MCP Servers".to_string(), McpSummary::text);
+        let icon_color = match &summary {
+            Some(summary) if summary.problems > 0 => Color::Warning,
+            _ => Color::Muted,
+        };
         let view = cx.entity().downgrade();
+        let trigger = Button::new("zzed-mcp-servers-button", label)
+            .label_size(LabelSize::XSmall)
+            .color(Color::Muted)
+            .start_icon(
+                Icon::from_path(PLUG_ICON)
+                    .size(IconSize::XSmall)
+                    .color(icon_color),
+            )
+            .end_icon(
+                Icon::new(IconName::ChevronDown)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            );
         Some(
             PopoverMenu::new("zzed-mcp-servers")
-                .trigger_with_tooltip(
-                    ButtonLike::new("zzed-mcp-servers-button").child(
-                        h_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .relative()
-                                    .child(
-                                        Icon::from_path(PLUG_ICON)
-                                            .size(IconSize::Small)
-                                            .color(Color::Muted),
-                                    )
-                                    .when(needs_attention, |this| {
-                                        this.child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .right_0()
-                                                .size_1()
-                                                .rounded_full()
-                                                .bg(Color::Warning.color(cx)),
-                                        )
-                                    }),
-                            )
-                            .children(summary.map(|summary| {
-                                Label::new(summary.connected.to_string())
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                            })),
-                    ),
-                    Tooltip::text(tooltip),
-                )
-                .anchor(gpui::Anchor::BottomRight)
+                .trigger_with_tooltip(trigger, Tooltip::text(tooltip))
+                .anchor(gpui::Anchor::BottomLeft)
                 .menu(move |_, cx| {
                     let view = view.clone();
                     let servers = servers.clone();
@@ -204,12 +199,16 @@ impl McpSummary {
         }
     }
 
-    fn text(&self) -> String {
-        let connected = format!(
-            "{} MCP {} connected",
+    fn label(&self) -> String {
+        format!(
+            "{} MCP {}",
             self.connected,
             pluralize("server", self.connected)
-        );
+        )
+    }
+
+    fn text(&self) -> String {
+        let connected = format!("{} connected", self.label());
         match self.problems {
             0 => connected,
             1 => format!("{connected}, 1 needs attention"),

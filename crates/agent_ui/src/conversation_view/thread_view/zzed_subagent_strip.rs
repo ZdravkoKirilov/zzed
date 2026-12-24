@@ -1,6 +1,7 @@
 //! Zzed: a strip above the message editor listing the subagents this thread started.
 //! Running ones show as chips, the rest sit in a menu; both scroll to the subagent's card.
-//! The thread's skills (see `zzed_skills`) follow them.
+//! The thread's skills (see `zzed_skills`) and its agent's MCP servers (see
+//! `zzed_mcp_indicator`) follow them.
 
 use super::*;
 
@@ -86,13 +87,17 @@ impl ThreadView {
             .collect()
     }
 
-    pub(super) fn zzed_render_subagent_strip(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn zzed_render_subagent_strip(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if self.is_subagent() {
             return None;
         }
         let listings = self.zzed_subagent_listings(cx);
+        let mcp_servers = self.zzed_render_mcp_indicator(cx);
         let skills = self.zzed_render_skills(cx);
-        if listings.is_empty() && skills.is_none() {
+        if listings.is_empty() && skills.is_none() && mcp_servers.is_none() {
             return None;
         }
         let parent_is_generating =
@@ -185,6 +190,7 @@ impl ThreadView {
                 .children(chips)
                 .children(finished_menu)
                 .children(skills)
+                .children(mcp_servers)
                 .into_any_element(),
         )
     }

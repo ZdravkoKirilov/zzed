@@ -62,7 +62,7 @@ use super::subagent_card::{
 use super::*;
 
 mod zzed_thread_view;
-mod zzed_mcp_indicator; // Zzed
+pub(crate) mod zzed_mcp_indicator; // Zzed
 pub(crate) mod zzed_skills; // Zzed
 mod zzed_subagent_strip; // Zzed
 mod zzed_tool_output;
@@ -769,7 +769,7 @@ pub struct ThreadView {
     /// Zzed: long tool outputs the user expanded past their preview.
     zzed_whole_tool_outputs: HashSet<SharedString>,
     /// Zzed: the MCP servers of this chat's agent.
-    zzed_mcp: Option<zzed_mcp_indicator::ThreadMcp>,
+    pub(crate) zzed_mcp: Option<zzed_mcp_indicator::ThreadMcp>,
     pub list_state: ListState,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
@@ -5961,7 +5961,6 @@ impl ThreadView {
                                     .gap_1()
                                     .children(self.render_activity_status_label(cx))
                                     .children(discard_draft_button)
-                                    .children(self.zzed_render_mcp_indicator(cx)) // Zzed
                                     .children(self.render_token_usage(cx))
                                     .children(self.render_thread_only_indicator(cx))
                                     .children(self.profile_selector.clone())
