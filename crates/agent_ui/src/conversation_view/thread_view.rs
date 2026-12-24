@@ -63,6 +63,7 @@ use super::*;
 
 mod zzed_thread_view;
 mod zzed_mcp_indicator; // Zzed
+pub(crate) mod zzed_skills; // Zzed
 mod zzed_subagent_strip; // Zzed
 mod zzed_tool_output;
 

@@ -1,5 +1,5 @@
-//! Zzed: the MCP servers an agent has by itself, read from a helper process of the
-//! agent (see `McpHelper`), and the actions on them.
+//! Zzed: the MCP servers and skills an agent has by itself, read from a helper process
+//! of the agent (see `McpHelper`), and the actions on the servers.
 //!
 //! Claude's actions go through the chat as `/mcp` commands, since only the running
 //! session can reconnect its servers. Droid's go through the helper: a running Droid
@@ -74,6 +74,12 @@ pub(crate) enum McpAction {
     CancelSignIn,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Skill {
+    pub(crate) name: SharedString,
+    pub(crate) aliases: Vec<SharedString>,
+}
+
 /// The agent's servers in one folder, shared by the chats there.
 pub(crate) struct McpServers {
     agent: AgentId,
@@ -81,6 +87,7 @@ pub(crate) struct McpServers {
     project: WeakEntity<Project>,
     directory: PathBuf,
     servers: Option<Vec<McpServer>>,
+    skills: Option<Vec<Skill>>,
     error: Option<SharedString>,
     action_error: Option<(SharedString, SharedString)>,
     busy: HashMap<SharedString, McpAction>,
@@ -117,6 +124,7 @@ impl McpServers {
             project,
             directory,
             servers: None,
+            skills: None,
             error: None,
             action_error: None,
             busy: HashMap::default(),
@@ -137,6 +145,11 @@ impl McpServers {
     /// Known servers, those with problems first. `None` until the first answer.
     pub(crate) fn servers(&self) -> Option<&[McpServer]> {
         self.servers.as_deref()
+    }
+
+    /// The skills the agent can use, or `None` while they aren't known.
+    pub(crate) fn skills(&self) -> Option<&[Skill]> {
+        self.skills.as_deref()
     }
 
     pub(crate) fn error(&self) -> Option<&SharedString> {
@@ -255,6 +268,14 @@ async fn follow(
     let mut tools = HashMap::default();
     let mut tools_of = Vec::new();
     client.initialize().await?;
+    // Before the servers, which can take long to connect.
+    if let Some(skills) = client.skills().await.log_err() {
+        this.update(cx, |this, cx| {
+            this.skills = Some(skills);
+            cx.notify();
+        })
+        .ok();
+    }
     loop {
         let mut servers = client.servers().await?;
         let settled = !servers
@@ -468,6 +489,14 @@ impl Client {
         }
     }
 
+    async fn skills(&mut self) -> Result<Vec<Skill>> {
+        let answer = match self.kind {
+            McpHelperKind::Claude => self.ask_claude("reload_skills").await,
+            McpHelperKind::Droid => self.ask_droid("droid.list_skills", json!({})).await,
+        };
+        skills(&answer.context("Reading the agent's skills")?)
+    }
+
     async fn ask_claude(&mut self, subtype: &str) -> Result<Value> {
         let id = self.next_id();
         self.helper
@@ -566,6 +595,26 @@ impl Client {
             .await?;
         Ok(())
     }
+}
+
+/// Both agents answer with a `skills` list. Only Droid's has skills that are turned off.
+fn skills(answer: &Value) -> Result<Vec<Skill>> {
+    let skills = answer["skills"]
+        .as_array()
+        .context("The agent didn't list its skills")?;
+    Ok(skills
+        .iter()
+        .filter(|skill| skill["enabled"] != false)
+        .filter_map(|skill| {
+            let aliases = skill["aliases"].as_array().into_iter().flatten();
+            Some(Skill {
+                name: skill["name"].as_str()?.to_string().into(),
+                aliases: aliases
+                    .filter_map(|alias| Some(alias.as_str()?.to_string().into()))
+                    .collect(),
+            })
+        })
+        .collect())
 }
 
 fn error_text(server: &Value) -> Option<SharedString> {
@@ -852,6 +901,29 @@ mod tests {
                 (McpStatus::Disabled, false, false),
             ]
         );
+    }
+
+    #[test]
+    fn skills_that_are_off_are_not_counted() {
+        let answer = json!({"skills": [
+            {"name": "but", "aliases": ["gitbutler"], "source": "user"},
+            {"name": "wiki", "enabled": true, "content": "text"},
+            {"name": "off", "enabled": false},
+        ]});
+        assert_eq!(
+            skills(&answer).expect("a list"),
+            [
+                Skill {
+                    name: "but".into(),
+                    aliases: vec!["gitbutler".into()],
+                },
+                Skill {
+                    name: "wiki".into(),
+                    aliases: Vec::new(),
+                },
+            ]
+        );
+        assert!(skills(&json!({})).is_err(), "no list isn't an empty list");
     }
 
     #[test]

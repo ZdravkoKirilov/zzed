@@ -15,6 +15,12 @@ pub(super) struct ThreadMcp {
     _subscriptions: [Subscription; 2],
 }
 
+impl ThreadMcp {
+    pub(super) fn servers(&self) -> &Entity<McpServers> {
+        &self.servers
+    }
+}
+
 impl ThreadView {
     /// The servers of this chat's agent, or `None` for an agent that can't be asked.
     fn zzed_mcp_servers(&mut self, cx: &mut Context<Self>) -> Option<Entity<McpServers>> {

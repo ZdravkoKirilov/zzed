@@ -1,5 +1,6 @@
 //! Zzed: a strip above the message editor listing the subagents this thread started.
 //! Running ones show as chips, the rest sit in a menu; both scroll to the subagent's card.
+//! The thread's skills (see `zzed_skills`) follow them.
 
 use super::*;
 
@@ -90,7 +91,8 @@ impl ThreadView {
             return None;
         }
         let listings = self.zzed_subagent_listings(cx);
-        if listings.is_empty() {
+        let skills = self.zzed_render_skills(cx);
+        if listings.is_empty() && skills.is_none() {
             return None;
         }
         let parent_is_generating =
@@ -182,6 +184,7 @@ impl ThreadView {
                 .flex_wrap()
                 .children(chips)
                 .children(finished_menu)
+                .children(skills)
                 .into_any_element(),
         )
     }
