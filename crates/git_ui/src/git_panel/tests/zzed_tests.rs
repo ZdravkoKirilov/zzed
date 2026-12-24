@@ -179,3 +179,46 @@ async fn test_section_diff_stats_split_staged_and_unstaged_lines(cx: &mut TestAp
         assert_eq!(panel.diff_stat_total, full_total);
     });
 }
+
+fn add_review_toolbar(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    workspace.update_in(cx, |workspace, window, cx| {
+        let toolbar = workspace.active_pane().read(cx).toolbar().clone();
+        let review_toolbar = cx.new(crate::zzed_review_view::ZzedReviewToolbar::new);
+        toolbar.update(cx, |toolbar, cx| {
+            toolbar.add_item(review_toolbar, window, cx)
+        });
+    });
+}
+
+fn open_first_file(panel: &Entity<GitPanel>, cx: &mut VisualTestContext) {
+    panel.update_in(cx, |panel, window, cx| {
+        panel.selected_entry = panel
+            .entries
+            .iter()
+            .position(|entry| entry.status_entry().is_some());
+        panel.open_diff(&menu::Confirm, window, cx);
+    });
+}
+
+// Opening a diff used to crash when the review bar read the workspace while
+// the workspace was adding the diff.
+#[gpui::test]
+async fn test_open_file_with_review_toolbar(cx: &mut TestAppContext) {
+    let (test, mut cx) = setup_branch_mode_test(cx, Some("refs/remotes/origin/main")).await;
+    let cx = &mut cx;
+    add_review_toolbar(&test.workspace, cx);
+
+    open_first_file(&test.panel, cx);
+    settle_branch_mode(cx);
+    test.workspace.read_with(cx, |workspace, cx| {
+        assert!(workspace.active_item_as::<ProjectDiff>(cx).is_some());
+    });
+
+    test.panel.update_in(cx, |panel, window, cx| {
+        panel.enter_branch_mode(window, cx);
+    });
+    settle_branch_mode(cx);
+    open_first_file(&test.panel, cx);
+    settle_branch_mode(cx);
+    assert_eq!(branch_diff_bases(&test.workspace, cx), ["origin/main"]);
+}
