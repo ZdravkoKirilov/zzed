@@ -1,5 +1,5 @@
 //! Zzed: handles `agent::ExplainCode`, from the editor's "Explain Selection"
-//! or a diff view's review bar. The answer goes to a side tab, an ephemeral
+//! or a diff view's review bar, and "Explain" for text selected in a chat. The answer goes to a side tab, an ephemeral
 //! chat forked from the current one where its agent can fork (so the agent
 //! still knows why it made the change), or to a chat itself, where the prompt
 //! waits to be sent. Side tabs offer to explain again in another style.
@@ -22,6 +22,7 @@ use crate::agent_panel::AgentPanel;
 use crate::agent_panel::zzed_fork_thread::start_fork;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
 use crate::thread_metadata_store::ThreadId;
+use crate::zzed_quote::quote_chip_text;
 use crate::{Agent, AgentInitialContent, AgentThreadSource, ConversationView};
 
 /// Side tabs that hold an explanation, which get "explain again" buttons.
@@ -39,13 +40,7 @@ pub(crate) fn explain_code(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let remembered = explain_choices(cx);
-    let choices = ExplainChoices {
-        style: action.style.clone().unwrap_or(remembered.style),
-        answer_in: action.answer_in.unwrap_or(remembered.answer_in),
-    };
-    remember_explain_choices(choices.clone(), cx);
-
+    let choices = choose(action.style.clone(), action.answer_in, cx);
     let Some(scope) = action
         .scope
         .clone()
@@ -62,23 +57,97 @@ pub(crate) fn explain_code(
         );
         return;
     };
+    explain(
+        workspace,
+        scope,
+        None,
+        choices,
+        action.thread.clone(),
+        window,
+        cx,
+    );
+}
+
+/// Explains `quote`, selected in `message` of `conversation`.
+pub(crate) fn explain_chat_selection(
+    workspace: &mut Workspace,
+    conversation: &Entity<ConversationView>,
+    quote: &str,
+    message: &str,
+    action: &ExplainCode,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let choices = choose(action.style.clone(), action.answer_in, cx);
+    let thread = super::zzed_thread_target::key_for_conversation(workspace, conversation, cx);
+    explain(
+        workspace,
+        chat_selection_scope(quote),
+        chat_selection_context(quote, message),
+        choices,
+        thread,
+        window,
+        cx,
+    );
+}
+
+fn chat_selection_scope(quote: &str) -> String {
+    format!(
+        "Explain this part of an agent's reply:\n\n{}",
+        quote_chip_text(quote, "")
+    )
+}
+
+/// The message around the quote, for an agent that can't see the chat.
+fn chat_selection_context(quote: &str, message: &str) -> Option<String> {
+    (quote.trim() != message.trim()).then(|| {
+        format!(
+            "For context, the message it's from:\n\n{}",
+            quote_chip_text(message, "")
+        )
+    })
+}
+
+/// Fills in what the user didn't pick with their last choices, and remembers the result.
+fn choose(
+    style: Option<String>,
+    answer_in: Option<ExplainAnswerIn>,
+    cx: &mut App,
+) -> ExplainChoices {
+    let remembered = explain_choices(cx);
+    let choices = ExplainChoices {
+        style: style.unwrap_or(remembered.style),
+        answer_in: answer_in.unwrap_or(remembered.answer_in),
+    };
+    remember_explain_choices(choices.clone(), cx);
+    choices
+}
+
+/// `context` is only sent to an agent that starts without the chat's history.
+fn explain(
+    workspace: &mut Workspace,
+    scope: String,
+    context: Option<String>,
+    choices: ExplainChoices,
+    thread: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let prompt = format!(
         "{scope}\n\n{} {OVERVIEW_INSTRUCTION}",
         explain_style_instruction(&choices.style, cx)
     );
     match choices.answer_in {
         ExplainAnswerIn::Chat => {
-            let action = git_ui::zzed_review_view::ZzedAskAgent {
-                prompt,
-                thread: action.thread.clone(),
-            };
+            let action = git_ui::zzed_review_view::ZzedAskAgent { prompt, thread };
             super::zzed_thread_target::ask_agent(workspace, &action, window, cx);
         }
         ExplainAnswerIn::SideTab => explain_in_side_tab(
             workspace,
             None,
             prompt,
-            action.thread.as_deref(),
+            context,
+            thread.as_deref(),
             window,
             cx,
         ),
@@ -153,11 +222,13 @@ fn source_conversation(
     super::zzed_thread_target::conversation_for_key(workspace, &key, cx)
 }
 
-/// Titled after the chat it's about if `title` is none.
+/// Titled after the chat it's about if `title` is none. `context` is added to
+/// the prompt when the side tab can't get the chat's history.
 pub(crate) fn explain_in_side_tab(
     workspace: &mut Workspace,
     title: Option<SharedString>,
     prompt: String,
+    context: Option<String>,
     thread: Option<&str>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -189,6 +260,10 @@ pub(crate) fn explain_in_side_tab(
     let Some((fork, work_dirs)) = fork else {
         // No chat to fork from, or its agent can't fork: a fresh chat with
         // the same agent reads the code without the chat's history.
+        let prompt = match context {
+            Some(context) => format!("{prompt}\n\n{context}"),
+            None => prompt,
+        };
         let conversation_view = panel.update(cx, |panel, cx| {
             panel.zzed_explain_conversation_view(agent, None, None, title, prompt, window, cx)
         });
@@ -324,6 +399,19 @@ impl AgentPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quotes_the_message_only_when_the_selection_is_part_of_it() {
+        assert_eq!(
+            chat_selection_scope("one\ntwo"),
+            "Explain this part of an agent's reply:\n\n> one\n> two"
+        );
+        assert_eq!(chat_selection_context("all of it", "all of it\n"), None);
+        assert_eq!(
+            chat_selection_context("part", "part of it").as_deref(),
+            Some("For context, the message it's from:\n\n> part of it")
+        );
+    }
 
     #[test]
     fn labels_selected_lines() {

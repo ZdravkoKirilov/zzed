@@ -378,3 +378,74 @@ async fn test_zzed_explain_in_chat_fills_in_the_prompt(cx: &mut TestAppContext) 
         editor::zzed_explain::ExplainAnswerIn::Chat
     );
 }
+
+#[gpui::test]
+async fn test_zzed_explain_text_selected_in_a_chat(cx: &mut TestAppContext) {
+    let (panel, mut cx) = setup_visible_panel(cx).await;
+    cx.update(|_, cx| zzed_thread_tab::init(cx));
+    let workspace = panel
+        .read_with(&cx, |panel, _| panel.workspace.upgrade())
+        .expect("workspace");
+    let connection = StubAgentConnection::new();
+    connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+        acp::ContentChunk::new("idempotent retries".into()),
+    )]);
+    open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+    send_message(&panel, &mut cx);
+    cx.run_until_parked();
+    let view = panel.read_with(&cx, |panel, _| {
+        panel.active_conversation_view().expect("view").clone()
+    });
+
+    let select_word_and_explain = |cx: &mut VisualTestContext| {
+        let bounds = cx
+            .debug_bounds("message-content-1-0-0")
+            .expect("agent reply");
+        let position = bounds.origin + gpui::point(px(12.), bounds.size.height / 2.);
+        cx.simulate_event(gpui::MouseDownEvent {
+            position,
+            button: gpui::MouseButton::Left,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(
+            position,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        let explain = cx.debug_bounds("explain-selection").expect("Explain");
+        cx.simulate_click(explain.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+    };
+
+    let set_answer_in = |answer_in, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let mut choices = editor::zzed_explain::explain_choices(cx);
+            choices.answer_in = answer_in;
+            editor::zzed_explain::remember_explain_choices(choices, cx);
+        });
+    };
+    set_answer_in(editor::zzed_explain::ExplainAnswerIn::Chat, &mut cx);
+    select_word_and_explain(&mut cx);
+    let text = cx.read(|cx| {
+        let thread_view = view.read(cx).active_thread().expect("loaded thread");
+        thread_view.read(cx).message_editor.read(cx).text(cx)
+    });
+    assert!(
+        text.starts_with("Explain this part of an agent's reply:\n\n> idempotent\n\nExplain it"),
+        "{text}"
+    );
+
+    connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+        acp::ContentChunk::new("explained".into()),
+    )]);
+    let count_tabs = |cx: &VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| workspace.items(cx).count())
+    };
+    let tabs = count_tabs(&cx);
+    set_answer_in(editor::zzed_explain::ExplainAnswerIn::SideTab, &mut cx);
+    select_word_and_explain(&mut cx);
+    assert_eq!(count_tabs(&cx), tabs + 1, "the answer opens in a side tab");
+}

@@ -339,7 +339,7 @@ pub(crate) fn discuss_pattern(
         ask_agent(workspace, &ZzedAskAgent { prompt, thread }, window, cx);
     } else {
         let title = SharedString::from(format!("Discuss: {pattern}"));
-        explain_in_side_tab(workspace, Some(title), prompt, None, window, cx);
+        explain_in_side_tab(workspace, Some(title), prompt, None, None, window, cx);
     }
 }
 

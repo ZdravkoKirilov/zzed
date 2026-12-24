@@ -6,6 +6,8 @@ use crate::ReplyToSelection;
 use crate::agent_images::{
     AgentImages, ImageFile, PreviewImage, open_image_preview, render_image_thumbnail,
 };
+use crate::agent_panel::zzed_thread_tab::zzed_explain::explain_chat_selection;
+use editor::zzed_explain::{ExplainAnswerIn, ExplainCode, explain_choices, explain_menu};
 use gpui::{EntityId, ImageSource, MouseButton, MouseDownEvent, Pixels, deferred, px};
 
 /// State of the small "Reply" box shown under a selection in an agent
@@ -61,8 +63,8 @@ impl ThreadView {
         self.sync_renamed_title(title, window, cx);
     }
 
-    /// Draws either the "Reply" button under a fresh selection, or the
-    /// comment box once the button was clicked.
+    /// Draws either the "Reply" and "Explain" buttons under a fresh selection, or the
+    /// comment box once "Reply" was clicked.
     pub(super) fn render_quote_reply_overlay(
         &self,
         markdown: &Entity<Markdown>,
@@ -80,41 +82,116 @@ impl ThreadView {
         let quote = markdown.read(cx).selected_markdown()?;
         let markdown_id = markdown.entity_id();
 
-        // `element_hover` is semi-transparent, so lay it over the popover's own
-        // surface instead of replacing it, or the thread shows through on hover.
-        let colors = cx.theme().colors();
-        let hover_bg = colors
-            .elevated_surface_background
-            .blend(colors.element_hover);
+        let choices = explain_choices(cx);
+        let destination = match choices.answer_in {
+            ExplainAnswerIn::SideTab => "a side tab",
+            ExplainAnswerIn::Chat => "this chat",
+        };
+        let markdown = markdown.clone();
+        let explain_quote = quote.clone();
 
-        let button = h_flex()
-            .id("reply-to-selection")
+        let colors = cx.theme().colors();
+        let accent = colors.text_accent;
+        let popover = h_flex()
             .elevation_2(cx)
-            .px_1p5()
-            .py_0p5()
-            .gap_1()
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover_bg))
-            .child(
-                Icon::new(IconName::Quote)
-                    .size(IconSize::XSmall)
-                    .color(Color::Muted),
-            )
-            .child(Label::new("Reply").size(LabelSize::Small))
+            .bg(colors
+                .elevated_surface_background
+                .blend(accent.opacity(0.1)))
+            .border_color(accent.opacity(0.7))
+            .shadow_lg()
+            .p_0p5()
+            .gap_0p5()
             // Mouse *down*, not click: pressing the mouse clears the markdown
-            // selection, which hides this button before a click could finish.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.open_quote_reply(markdown_id, anchor, quote.clone(), window, cx);
-                }),
+            // selection, which hides these buttons before a click could finish.
+            .child(
+                Self::selection_popover_button("reply-to-selection", IconName::Quote, "Reply", cx)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_quote_reply(markdown_id, anchor, quote.clone(), window, cx);
+                        }),
+                    ),
+            )
+            .child(div().w_px().h_4().bg(accent.opacity(0.4)))
+            .child(
+                Self::selection_popover_button(
+                    "explain-selection",
+                    IconName::ZedAssistant,
+                    "Explain",
+                    cx,
+                )
+                .tooltip(Tooltip::text(format!(
+                    "Explain the selected text, {} style, answered in {destination}. \
+                     Right-click the selection for other styles.",
+                    choices.style
+                )))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let message = markdown.read(cx).source().to_string();
+                        let action = ExplainCode::default();
+                        this.explain_selection(explain_quote.clone(), message, action, window, cx);
+                    }),
+                ),
             );
 
         Some(Self::position_quote_overlay(
             anchor,
-            button.into_any_element(),
+            popover.into_any_element(),
         ))
+    }
+
+    fn selection_popover_button(
+        id: &'static str,
+        icon: IconName,
+        label: &'static str,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let hover_background = cx.theme().colors().text_accent.opacity(0.2);
+        h_flex()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .px_2()
+            .py_1()
+            .gap_1p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_background))
+            .child(Icon::new(icon).size(IconSize::Small).color(Color::Accent))
+            .child(Label::new(label))
+    }
+
+    /// Deferred because explaining reads this chat's views, and looks them up
+    /// through the workspace, while this one is still being updated.
+    fn explain_selection(
+        &self,
+        quote: String,
+        message: String,
+        action: ExplainCode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.clone();
+        let conversation = self.server_view.clone();
+        window.defer(cx, move |window, cx| {
+            let Some((workspace, conversation)) = workspace.upgrade().zip(conversation.upgrade())
+            else {
+                return;
+            };
+            workspace.update(cx, |workspace, cx| {
+                explain_chat_selection(
+                    workspace,
+                    &conversation,
+                    &quote,
+                    &message,
+                    &action,
+                    window,
+                    cx,
+                );
+            });
+        });
     }
 
     fn render_quote_reply_box(&self, reply: &QuoteReply, cx: &Context<Self>) -> AnyElement {
@@ -149,17 +226,19 @@ impl ThreadView {
         Self::position_quote_overlay(reply.anchor, box_element.into_any_element())
     }
 
-    /// Places `element` just below `anchor`, painted above the rest of the thread.
+    /// Places `element` just below `anchor`, painted above the rest of the
+    /// thread but below menus, so it can't cover the selection's context menu.
+    /// The spacer gives way when the element would run off the right edge.
     fn position_quote_overlay(anchor: gpui::Point<Pixels>, element: AnyElement) -> AnyElement {
         deferred(
-            div()
+            h_flex()
                 .absolute()
-                .left(anchor.x)
+                .left_0()
+                .right_0()
                 .top(anchor.y + px(4.))
-                .occlude()
-                .child(element),
+                .child(div().w(anchor.x).min_w_0().flex_shrink_1())
+                .child(div().flex_none().occlude().child(element)),
         )
-        .with_priority(1)
         .into_any_element()
     }
 
@@ -440,14 +519,29 @@ impl ThreadView {
             })
     }
 
-    /// The context menu's "Reply to Selection" entry: quotes the selection into
-    /// the message editor.
+    /// The context menu's "Reply to Selection" entry, which quotes the selection
+    /// into the message editor, and its "Explain Selection" submenu.
     pub(super) fn reply_to_selection_menu_entry(
         menu: ContextMenu,
         entity: Entity<Self>,
         markdown_entity: Entity<Markdown>,
         selected_markdown: SharedString,
     ) -> ContextMenu {
+        let explain = {
+            let entity = entity.clone();
+            let markdown_entity = markdown_entity.clone();
+            let quote = selected_markdown.clone();
+            move |style: Option<String>, window: &mut Window, cx: &mut App| {
+                let message = markdown_entity.read(cx).source().to_string();
+                let action = ExplainCode {
+                    style,
+                    ..Default::default()
+                };
+                entity.update(cx, |this, cx| {
+                    this.explain_selection(quote.to_string(), message, action, window, cx);
+                });
+            }
+        };
         menu.entry(
             "Reply to Selection",
             Some(Box::new(ReplyToSelection)),
@@ -463,6 +557,9 @@ impl ThreadView {
                 });
             },
         )
+        .submenu("Explain Selection", move |menu, _, cx| {
+            explain_menu(menu, "This chat".into(), explain.clone(), cx)
+        })
     }
 
     /// "Fork from here" in the turn's footer; subagents can't be forked.
@@ -521,8 +618,9 @@ impl ThreadView {
         }
     }
 
-    /// Lets a block of agent markdown answer `ReplyToSelection` and draw the
-    /// "Reply" button or box over its selection.
+    /// Lets a block of agent markdown answer `ReplyToSelection` and
+    /// `ExplainCode`, and draw the "Reply" and "Explain" buttons or the reply
+    /// box over its selection.
     pub(super) fn with_reply_to_selection(
         &self,
         element: Stateful<Div>,
@@ -534,6 +632,19 @@ impl ThreadView {
                 let markdown = markdown.clone();
                 move |this, _: &ReplyToSelection, window, cx| {
                     this.reply_to_markdown_selection(&markdown, window, cx);
+                }
+            }))
+            .on_action(cx.listener({
+                let markdown = markdown.clone();
+                move |this, action: &ExplainCode, window, cx| {
+                    let quote = markdown.read(cx).selected_markdown();
+                    match quote.filter(|_| action.scope.is_none()) {
+                        Some(quote) => {
+                            let message = markdown.read(cx).source().to_string();
+                            this.explain_selection(quote, message, action.clone(), window, cx);
+                        }
+                        None => cx.propagate(),
+                    }
                 }
             }))
             .children(self.render_quote_reply_overlay(&markdown, cx))

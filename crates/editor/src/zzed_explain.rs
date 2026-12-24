@@ -1,6 +1,6 @@
 //! Zzed: "Explain" asks an agent to explain code, from the editor's context
-//! menu (the selection) or a diff view's review bar (the files it shows). The
-//! style and where the answer goes are remembered across restarts. `agent_ui`
+//! menu (the selection), a diff view's review bar (the files it shows) or text
+//! selected in an agent chat. The style and where the answer goes are remembered across restarts. `agent_ui`
 //! handles [`ExplainCode`], since this crate can't depend on it.
 
 use db::kvp::KeyValueStore;
@@ -8,6 +8,7 @@ use gpui::{Action, App, AppContext as _, Global, SharedString, TaskExt as _};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{ExplainStyleContent, RegisterSetting, Settings};
+use ui::{ContextMenu, IconPosition, Window};
 use util::ResultExt as _;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -182,6 +183,54 @@ pub fn remember_explain_choices(choices: ExplainChoices, cx: &mut App) {
             .await
     })
     .detach_and_log_err(cx);
+}
+
+/// Adds the styles, which explain right away, and the choice of where answers go.
+pub fn explain_menu(
+    mut menu: ContextMenu,
+    chat_label: SharedString,
+    explain: impl Fn(Option<String>, &mut Window, &mut App) + Clone + 'static,
+    cx: &App,
+) -> ContextMenu {
+    let choices = explain_choices(cx);
+    for style in explain_styles(cx) {
+        let explain = explain.clone();
+        let name = style.name;
+        menu = menu.toggleable_entry(
+            name.clone(),
+            choices.style == name.as_ref(),
+            IconPosition::Start,
+            None,
+            move |window, cx| explain(Some(name.to_string()), window, cx),
+        );
+    }
+    menu = menu.separator().header("Answer in");
+    for (label, answer_in) in [
+        (
+            SharedString::new_static("Side tab"),
+            ExplainAnswerIn::SideTab,
+        ),
+        (chat_label, ExplainAnswerIn::Chat),
+    ] {
+        let style = choices.style.clone();
+        menu = menu.toggleable_entry(
+            label,
+            choices.answer_in == answer_in,
+            IconPosition::Start,
+            None,
+            move |_, cx| {
+                remember_explain_choices(
+                    ExplainChoices {
+                        style: style.clone(),
+                        answer_in,
+                    },
+                    cx,
+                );
+                cx.refresh_windows();
+            },
+        );
+    }
+    menu
 }
 
 #[cfg(test)]

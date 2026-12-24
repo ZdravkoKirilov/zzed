@@ -191,6 +191,22 @@ pub(super) fn threads_in(workspace: &Workspace, cx: &App) -> Vec<ZzedAgentThread
         .collect()
 }
 
+/// The key `conversation` has in [`agent_threads`], if it's open in `workspace`.
+pub(super) fn key_for_conversation(
+    workspace: &Workspace,
+    conversation: &Entity<ConversationView>,
+    cx: &App,
+) -> Option<String> {
+    let panel = workspace.panel::<AgentPanel>(cx)?;
+    open_threads(workspace, &panel, cx)
+        .into_iter()
+        .find(|entry| match &entry.target {
+            ThreadTarget::Tab(tab) => tab.read(cx).conversation_view == *conversation,
+            ThreadTarget::Panel => panel.read(cx).active_conversation_view() == Some(conversation),
+        })
+        .map(|entry| thread_key(&entry.target))
+}
+
 /// The open chat that `key`, from [`agent_threads`], names.
 pub(super) fn conversation_for_key(
     workspace: &Workspace,
