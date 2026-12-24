@@ -2186,4 +2186,39 @@ mod tests {
         let scope = explain_scope(ZzedReviewDiffKind::AgentEdits, &files[..1], None);
         assert!(scope.ends_with("These are the edits you made in this chat."));
     }
+
+    #[gpui::test]
+    async fn test_opening_a_diff_with_the_review_toolbar(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ ".git": {}, "src": { "api.rs": "new api\n" } }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("src/api.rs", "old api\n".into())],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let toolbar = workspace.active_pane().read(cx).toolbar().clone();
+            let review_toolbar = cx.new(ZzedReviewToolbar::new);
+            toolbar.update(cx, |toolbar, cx| {
+                toolbar.add_item(review_toolbar, window, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        // The toolbar sees the new diff while the workspace is still adding it.
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at(workspace, None, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&workspace, cx), vec!["src/api.rs"]);
+    }
 }

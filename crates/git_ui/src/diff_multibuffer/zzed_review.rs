@@ -633,8 +633,15 @@ impl DiffMultibuffer {
         changed
     }
 
+    // Not through the workspace: toolbars ask for this while the workspace is
+    // being updated to add the diff, and reading it then panics.
     pub(crate) fn zzed_project(&self, cx: &App) -> Option<Entity<Project>> {
-        Some(self.workspace.upgrade()?.read(cx).project().clone())
+        self.editor
+            .read(cx)
+            .rhs_editor()
+            .read(cx)
+            .project()
+            .cloned()
     }
 
     /// The ref a branch diff compares against.
