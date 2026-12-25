@@ -2008,6 +2008,103 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_story_buttons_ask_the_confirmed_chat(cx: &mut TestAppContext) {
+        init_test(cx);
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            cx.on_action({
+                let asked = asked.clone();
+                move |action: &ZzedAskAgent, _| asked.borrow_mut().push(action.clone())
+            });
+            cx.set_global(ZzedAgentThreads(std::rc::Rc::new(|_, _| {
+                [("panel", "Panel chat", true), ("tab-1", "Tab chat", false)]
+                    .map(|(key, title, is_current)| ZzedAgentThread {
+                        key: key.into(),
+                        title: title.into(),
+                        is_current,
+                    })
+                    .to_vec()
+            })));
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ ".git": {}, "model.rs": "new model\n", "ui.rs": "new ui\n" }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("model.rs", "old model\n".into()),
+                ("ui.rs", "old ui\n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let toolbar = workspace.active_pane().read(cx).toolbar().clone();
+            toolbar.update(cx, |toolbar, cx| {
+                let review_toolbar = cx.new(ZzedReviewToolbar::new);
+                toolbar.add_item(review_toolbar, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            zzed_open_review(
+                &workspace,
+                Some(ZzedReviewDiffKind::Uncommitted),
+                window,
+                cx,
+            )
+            .unwrap()
+        });
+        cx.run_until_parked();
+
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        let ask_tab_chat = |button: &'static str, cx: &mut VisualTestContext| {
+            click(button, cx);
+            click("MENU_ITEM-Tab chat", cx);
+            assert!(asked.borrow().is_empty(), "nothing before confirming");
+            click("zzed-ask-confirm", cx);
+            let asked = std::mem::take(&mut *asked.borrow_mut());
+            let [action] = asked.as_slice() else {
+                panic!("{button} asked {} times", asked.len());
+            };
+            assert_eq!(action.thread.as_deref(), Some("tab-1"));
+            action.prompt.clone()
+        };
+
+        let prompt = ask_tab_chat("zzed-review-build-story", cx);
+        assert!(prompt.starts_with("Tell the uncommitted changes as a story"));
+
+        cx.update(|window, cx| {
+            let chapters = ["model.rs", "ui.rs"].map(|file| ZzedReviewChapter {
+                title: format!("About {file}"),
+                note: None,
+                files: vec![file.into()],
+            });
+            zzed_set_review_chapters(&workspace, None, chapters.to_vec(), None, window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let prompt = ask_tab_chat("zzed-review-ask-next-chapter", cx);
+        assert!(prompt.contains("chapter 2 of the review, \"About ui.rs\""));
+
+        fs.insert_file(path!("/project/ui.rs"), b"newer ui\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        let prompt = ask_tab_chat("zzed-review-redo-story", cx);
+        assert!(prompt.contains("- ui.rs"), "{prompt}");
+    }
+
+    #[gpui::test]
     async fn test_opening_a_diff_with_the_review_toolbar(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());

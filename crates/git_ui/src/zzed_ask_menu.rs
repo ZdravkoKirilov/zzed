@@ -138,7 +138,7 @@ pub(crate) fn render_ask_button(
     let on_confirm = Rc::new(on_confirm);
     let label = label.into();
     let tooltip = tooltip.into();
-    PopoverMenu::new(id)
+    let menu = PopoverMenu::new(id)
         // Not a tooltip on the button itself, which would cover the open menu.
         .trigger_with_tooltip(
             Button::new(SharedString::from(format!("{id}-trigger")), label)
@@ -163,6 +163,9 @@ pub(crate) fn render_ask_button(
                 window,
                 cx,
             ))
-        })
+        });
+    div()
+        .debug_selector(|| id.to_string())
+        .child(menu)
         .into_any_element()
 }
