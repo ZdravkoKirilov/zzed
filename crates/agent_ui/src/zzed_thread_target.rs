@@ -14,7 +14,8 @@ use gpui::{
 };
 use picker::{Picker, PickerDelegate};
 use ui::{HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
-use workspace::Workspace;
+use util::ResultExt as _;
+use workspace::{Toast, Workspace, notifications::NotificationId};
 use zed_actions::agent::AddSelectionToThreadPicker;
 
 use super::{
@@ -23,6 +24,7 @@ use super::{
 };
 use crate::agent_panel::AgentPanel;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
+use crate::message_editor::MessageEditor;
 use crate::thread_metadata_store::ThreadMetadataStore;
 use crate::{ConversationView, DEFAULT_THREAD_TITLE};
 
@@ -53,14 +55,7 @@ pub(crate) fn current_thread_title(
     cx: &App,
 ) -> Option<SharedString> {
     let workspace = workspace.read(cx);
-    let conversation_view = match last_focused_tab(workspace, cx) {
-        Some(tab) => tab.read(cx).conversation_view.clone(),
-        None => workspace
-            .panel::<AgentPanel>(cx)?
-            .read(cx)
-            .active_conversation_view()?
-            .clone(),
-    };
+    let conversation_view = current_conversation(workspace, cx)?;
     // Until the thread has loaded, its title is a status such as "Loading…".
     conversation_view.read(cx).active_thread()?;
     let title = plain_tab_title(&thread_title(&conversation_view, cx));
@@ -116,10 +111,29 @@ pub(crate) fn ask_agent(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let prompt = action.prompt.clone();
+    update_message_editor(
+        workspace,
+        action.thread.as_deref(),
+        move |message_editor, window, cx| message_editor.insert_text(&prompt, window, cx),
+        window,
+        cx,
+    );
+}
+
+/// Shows the chat `thread` names, or the last used one, then runs `update` on
+/// its message box and focuses it.
+pub(super) fn update_message_editor(
+    workspace: &mut Workspace,
+    thread: Option<&str>,
+    update: impl FnOnce(&mut MessageEditor, &mut Window, &mut Context<MessageEditor>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
         return;
     };
-    let chosen = action.thread.as_deref().and_then(|key| {
+    let chosen = thread.and_then(|key| {
         open_threads(workspace, &panel, cx)
             .into_iter()
             .find(|entry| thread_key(&entry.target) == key)
@@ -142,25 +156,38 @@ pub(crate) fn ask_agent(
                 workspace.toggle_panel_focus::<AgentPanel>(window, cx);
             }
             let Some(conversation_view) = panel.read(cx).active_conversation_view().cloned() else {
+                show_no_thread_toast(workspace, cx);
                 return;
             };
             conversation_view
         }
     };
-    let prompt = action.prompt.clone();
+    let workspace = workspace.weak_handle();
     conversation_view.update(cx, |_, cx| {
         cx.defer_in(window, move |conversation_view, window, cx| {
             let Some(thread) = conversation_view.active_thread().cloned() else {
-                log::warn!("No agent thread is ready for the review prompt");
+                workspace
+                    .update(cx, |workspace, cx| show_no_thread_toast(workspace, cx))
+                    .log_err();
                 return;
             };
             let message_editor = thread.read(cx).message_editor.clone();
-            message_editor.update(cx, |message_editor, cx| {
-                message_editor.insert_text(&prompt, window, cx)
-            });
+            message_editor.update(cx, |message_editor, cx| update(message_editor, window, cx));
             window.focus(&message_editor.focus_handle(cx), cx);
         });
     });
+}
+
+fn show_no_thread_toast(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    struct NoThreadReady;
+    workspace.show_toast(
+        Toast::new(
+            NotificationId::unique::<NoThreadReady>(),
+            "No agent chat is ready yet. Open one, or wait for it to load, and try again.",
+        )
+        .autohide(),
+        cx,
+    );
 }
 
 /// The workspace's open threads for the review bar, keyed so a later
@@ -191,35 +218,18 @@ pub(super) fn threads_in(workspace: &Workspace, cx: &App) -> Vec<ZzedAgentThread
         .collect()
 }
 
-/// The key `conversation` has in [`agent_threads`], if it's open in `workspace`.
-pub(super) fn key_for_conversation(
+/// The chat `AddSelectionToThread` would use.
+pub(super) fn current_conversation(
     workspace: &Workspace,
-    conversation: &Entity<ConversationView>,
-    cx: &App,
-) -> Option<String> {
-    let panel = workspace.panel::<AgentPanel>(cx)?;
-    open_threads(workspace, &panel, cx)
-        .into_iter()
-        .find(|entry| match &entry.target {
-            ThreadTarget::Tab(tab) => tab.read(cx).conversation_view == *conversation,
-            ThreadTarget::Panel => panel.read(cx).active_conversation_view() == Some(conversation),
-        })
-        .map(|entry| thread_key(&entry.target))
-}
-
-/// The open chat that `key`, from [`agent_threads`], names.
-pub(super) fn conversation_for_key(
-    workspace: &Workspace,
-    key: &str,
     cx: &App,
 ) -> Option<Entity<ConversationView>> {
-    let panel = workspace.panel::<AgentPanel>(cx)?;
-    let entry = open_threads(workspace, &panel, cx)
-        .into_iter()
-        .find(|entry| thread_key(&entry.target) == key)?;
-    match entry.target {
-        ThreadTarget::Tab(tab) => Some(tab.read(cx).conversation_view.clone()),
-        ThreadTarget::Panel => panel.read(cx).active_conversation_view().cloned(),
+    match last_focused_tab(workspace, cx) {
+        Some(tab) => Some(tab.read(cx).conversation_view.clone()),
+        None => workspace
+            .panel::<AgentPanel>(cx)?
+            .read(cx)
+            .active_conversation_view()
+            .cloned(),
     }
 }
 

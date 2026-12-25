@@ -58,7 +58,12 @@ pub(crate) fn quote_chip_label(quote: &str, comment: &str) -> SharedString {
     } else {
         comment
     };
-    let one_line = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    chip_label(source)
+}
+
+/// `text` on one line, cut to fit a chip.
+pub(crate) fn chip_label(text: &str) -> SharedString {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut label: String = one_line.chars().take(MAX_LABEL_CHARS).collect();
     if one_line.chars().count() > MAX_LABEL_CHARS {
         label.push('…');
@@ -79,6 +84,19 @@ pub(crate) fn insert_quote_chip(
         return;
     }
     let label = quote_chip_label(quote, comment);
+    insert_chip(editor, chip_text, label, IconName::Quote, window, cx);
+}
+
+/// Appends `chip_text` to the end of `editor`, shown as a removable chip, and
+/// moves the cursor after it. The text mustn't end in whitespace.
+pub(crate) fn insert_chip(
+    editor: &Entity<Editor>,
+    chip_text: String,
+    label: SharedString,
+    icon: IconName,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let tooltip: SharedString = chip_text.clone().into();
     let weak_editor = editor.downgrade();
 
@@ -89,7 +107,7 @@ pub(crate) fn insert_quote_chip(
             selections.select_ranges([end..end]);
         });
 
-        // Start the quote on its own line.
+        // Start the chip on its own line.
         let existing = editor.text(cx);
         if !existing.is_empty() && !existing.ends_with('\n') {
             editor.insert("\n", window, cx);
@@ -106,7 +124,7 @@ pub(crate) fn insert_quote_chip(
         let end = snapshot.anchor_before(start_offset + chip_text.len());
 
         let placeholder = FoldPlaceholder {
-            render: render_quote_chip(label.clone(), tooltip, weak_editor),
+            render: render_chip(label.clone(), icon, tooltip, weak_editor),
             merge_adjacent: false,
             ..Default::default()
         };
@@ -117,7 +135,7 @@ pub(crate) fn insert_quote_chip(
             render_trailer: None,
             metadata: Some(CreaseMetadata {
                 label,
-                icon_path: IconName::Quote.path().into(),
+                icon_path: icon.path().into(),
             }),
         };
         editor.insert_creases(vec![crease.clone()], cx);
@@ -126,8 +144,9 @@ pub(crate) fn insert_quote_chip(
 }
 
 /// Builds the function the editor calls to draw the chip in place of the text.
-fn render_quote_chip(
+fn render_chip(
     label: SharedString,
+    icon: IconName,
     tooltip: SharedString,
     editor: WeakEntity<Editor>,
 ) -> Arc<dyn Send + Sync + Fn(FoldId, Range<Anchor>, &mut App) -> AnyElement> {
@@ -137,18 +156,18 @@ fn render_quote_chip(
             .unwrap_or_default();
         let editor = editor.clone();
 
-        MentionCrease::new(fold_id, IconName::Quote.path(), label.clone())
+        MentionCrease::new(fold_id, icon.path(), label.clone())
             .is_toggled(is_selected)
             .tooltip(tooltip.clone())
             .on_remove(move |window, cx| {
-                remove_quote_chip(&editor, fold_range.clone(), window, cx);
+                remove_chip(&editor, fold_range.clone(), window, cx);
             })
             .into_any_element()
     })
 }
 
 /// Deletes the chip's text (and the newline after it) from the editor.
-fn remove_quote_chip(
+fn remove_chip(
     editor: &WeakEntity<Editor>,
     range: Range<Anchor>,
     window: &mut Window,
@@ -184,7 +203,10 @@ mod tests {
 
     #[test]
     fn test_quote_chip_label() {
-        assert_eq!(quote_chip_label("short  quote\ntext", ""), "short quote text");
+        assert_eq!(
+            quote_chip_label("short  quote\ntext", ""),
+            "short quote text"
+        );
         assert_eq!(quote_chip_label("quote", "my comment"), "my comment");
         let long = "x".repeat(50);
         assert_eq!(

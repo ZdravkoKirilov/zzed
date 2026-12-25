@@ -27,8 +27,10 @@ use crate::diff_multibuffer::{DiffMultibuffer, GitHubLink, ReviewChapter, is_tes
 use crate::project_diff::ProjectDiff;
 use crate::staged_diff::StagedDiff;
 use crate::unstaged_diff::UnstagedDiff;
+use crate::zzed_ask_menu::{AskChoice, AskStyles, render_ask_button};
 use crate::zzed_file_filter::{FileChapter, ZzedFileFilter, ZzedFileFilterKind, filter_for_editor};
 use editor::SplittableEditor;
+use editor::zzed_explain::{ExplainCode, ExplainScope};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZzedReviewDiffKind {
@@ -64,7 +66,7 @@ pub struct ZzedAskAgent {
 pub struct ZzedAgentThread {
     pub key: SharedString,
     pub title: SharedString,
-    /// The thread prompts go to unless the user picks another.
+    /// The thread used last, which prompts go to unless the user picks another.
     pub is_current: bool,
 }
 
@@ -75,9 +77,6 @@ pub struct ZzedAgentThreads(
 );
 
 impl gpui::Global for ZzedAgentThreads {}
-
-/// Keeps a long title from widening the review bar.
-const MAX_THREAD_TITLE_CHARS: usize = 25;
 
 impl ZzedReviewDiffKind {
     fn name(self) -> &'static str {
@@ -751,8 +750,6 @@ pub fn zzed_clear_review_code(
 pub struct ZzedReviewToolbar {
     source: Option<ReviewSource>,
     kind: ZzedReviewDiffKind,
-    /// The thread the user picked for this bar's prompts, by its key.
-    pinned_thread: Option<SharedString>,
     _observation: Option<Subscription>,
     /// Saved files can outdate the chapters without changing the diff's file list.
     _project_subscription: Option<Subscription>,
@@ -766,40 +763,10 @@ impl ZzedReviewToolbar {
         }
     }
 
-    /// The open chats, the one the bar's prompts go to, and its key when the
-    /// user picked it.
-    fn thread_target(
-        &self,
-        workspace: Option<Entity<Workspace>>,
-        cx: &App,
-    ) -> (
-        Vec<ZzedAgentThread>,
-        Option<ZzedAgentThread>,
-        Option<String>,
-    ) {
-        let threads = workspace
-            .zip(cx.try_global::<ZzedAgentThreads>())
-            .map(|(workspace, threads)| (threads.0)(&workspace, cx))
-            .unwrap_or_default();
-        let target = self
-            .pinned_thread
-            .as_ref()
-            .and_then(|pinned| threads.iter().find(|thread| &thread.key == pinned))
-            .or_else(|| threads.iter().find(|thread| thread.is_current))
-            .cloned();
-        let thread = self
-            .pinned_thread
-            .clone()
-            .filter(|_| target.as_ref().is_some_and(|target| !target.is_current))
-            .map(|key| key.to_string());
-        (threads, target, thread)
-    }
-
     pub fn new(_: &mut Context<Self>) -> Self {
         Self {
             source: None,
             kind: ZzedReviewDiffKind::Uncommitted,
-            pinned_thread: None,
             _observation: None,
             _project_subscription: None,
         }
@@ -861,7 +828,10 @@ impl Render for ZzedReviewToolbar {
         let github_error = review.github_error().cloned();
         let has_chapters = !review.chapters().is_empty();
         let kind = self.kind;
-        let (threads, target, thread) = self.thread_target(diff.read(cx).zzed_workspace(), cx);
+        let workspace = diff
+            .read(cx)
+            .zzed_workspace()
+            .map(|workspace| workspace.downgrade());
 
         let files_label = if shown == total {
             format!("All {total} files")
@@ -946,21 +916,15 @@ impl Render for ZzedReviewToolbar {
                 )
             })
             .when(!has_chapters && total > 0, |this| {
-                this.child(
-                    Button::new("zzed-review-build-chapters", "Build chapters")
-                        .label_size(LabelSize::Small)
-                        .start_icon(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall))
-                        .tooltip(Tooltip::text(
-                            "Ask the agent to split this diff into chapters. \
-                             The prompt waits in its message box for you to send.",
-                        ))
-                        .on_click({
-                            let thread = thread.clone();
-                            move |_, window, cx| {
-                                ask_agent(build_chapters_prompt(kind), thread.clone(), window, cx)
-                            }
-                        }),
-                )
+                this.child(render_ask_button(
+                    "zzed-review-build-story",
+                    "Build story",
+                    "Ask an agent to tell these changes as a story, split into chapters. \
+                     The prompt waits in the chat's message box for you to send.",
+                    AskStyles::None,
+                    workspace.clone(),
+                    ask_agent(build_story_prompt(kind)),
+                ))
             })
             .when(shown > 0, |this| {
                 let shown_files = review
@@ -976,16 +940,10 @@ impl Render for ZzedReviewToolbar {
                 this.child(render_explain_button(
                     shown,
                     scope,
-                    thread.clone(),
-                    target.as_ref().map(|target| target.title.clone()),
-                    cx,
+                    explain_label(&shown_files),
+                    workspace.clone(),
                 ))
             })
-            .child(render_thread_target(
-                target,
-                threads,
-                cx.entity().downgrade(),
-            ))
             .child(div().flex_1())
             .when_some(github_error, |this, error| {
                 this.child(
@@ -1003,7 +961,7 @@ impl Render for ZzedReviewToolbar {
             .children(render_story_row(
                 &ReviewSource::Diff(diff),
                 kind,
-                thread,
+                workspace,
                 cx,
             ))
             .into_any_element()
@@ -1035,7 +993,10 @@ impl ZzedReviewToolbar {
             )
         };
         let shown = shown_files.len();
-        let (threads, target, thread) = self.thread_target(filter.read(cx).workspace(cx), cx);
+        let workspace = filter
+            .read(cx)
+            .workspace(cx)
+            .map(|workspace| workspace.downgrade());
         let files_label = if shown == total {
             format!("All {total} files")
         } else {
@@ -1086,21 +1047,15 @@ impl ZzedReviewToolbar {
                 )
             })
             .when(!has_chapters && total > 0, |this| {
-                this.child(
-                    Button::new("zzed-review-build-chapters", "Build chapters")
-                        .label_size(LabelSize::Small)
-                        .start_icon(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall))
-                        .tooltip(Tooltip::text(
-                            "Ask the agent to split these changes into chapters. \
-                             The prompt waits in its message box for you to send.",
-                        ))
-                        .on_click({
-                            let thread = thread.clone();
-                            move |_, window, cx| {
-                                ask_agent(build_chapters_prompt(kind), thread.clone(), window, cx)
-                            }
-                        }),
-                )
+                this.child(render_ask_button(
+                    "zzed-review-build-story",
+                    "Build story",
+                    "Ask an agent to tell these changes as a story, split into chapters. \
+                     The prompt waits in the chat's message box for you to send.",
+                    AskStyles::None,
+                    workspace.clone(),
+                    ask_agent(build_story_prompt(kind)),
+                ))
             })
             .when(shown > 0, |this| {
                 let command = explain_command(kind, &shown_files, base_ref);
@@ -1108,16 +1063,10 @@ impl ZzedReviewToolbar {
                 this.child(render_explain_button(
                     shown,
                     scope,
-                    thread.clone(),
-                    target.as_ref().map(|target| target.title.clone()),
-                    cx,
+                    explain_label(&shown_files),
+                    workspace.clone(),
                 ))
-            })
-            .child(render_thread_target(
-                target,
-                threads,
-                cx.entity().downgrade(),
-            ));
+            });
         v_flex()
             .w_full()
             .gap_1()
@@ -1125,7 +1074,7 @@ impl ZzedReviewToolbar {
             .children(render_story_row(
                 &ReviewSource::Files(filter),
                 kind,
-                thread,
+                workspace,
                 cx,
             ))
             .into_any_element()
@@ -1136,7 +1085,7 @@ impl ZzedReviewToolbar {
 fn render_story_row(
     source: &ReviewSource,
     kind: ZzedReviewDiffKind,
-    thread: Option<String>,
+    workspace: Option<WeakEntity<Workspace>>,
     cx: &App,
 ) -> Option<AnyElement> {
     let changed_since_chapters = source.changed_since_chapters(cx);
@@ -1220,33 +1169,29 @@ fn render_story_row(
                 next.zip(next.and_then(|index| chapters.get(index))),
                 |row, (index, chapter)| {
                     let prompt = next_chapter_prompt(kind, index, &chapter.title);
-                    row.child(
-                        Button::new("zzed-review-ask-next-chapter", "Next chapter")
-                            .label_size(LabelSize::Small)
-                            .start_icon(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall))
-                            .tooltip(Tooltip::text(format!(
-                                "Ask the agent to walk you through chapter {}. \
-                             The prompt waits in its message box for you to send.",
-                                index + 1
-                            )))
-                            .on_click({
-                                let thread = thread.clone();
-                                move |_, window, cx| {
-                                    ask_agent(prompt.clone(), thread.clone(), window, cx)
-                                }
-                            }),
-                    )
+                    row.child(render_ask_button(
+                        "zzed-review-ask-next-chapter",
+                        "Next chapter",
+                        format!(
+                            "Ask an agent to walk you through chapter {}. \
+                             The prompt waits in the chat's message box for you to send.",
+                            index + 1
+                        ),
+                        AskStyles::None,
+                        workspace.clone(),
+                        ask_agent(prompt),
+                    ))
                 },
             )
             .when(!changed_since_chapters.is_empty(), |row| {
                 let count = changed_since_chapters.len();
-                let prompt = redo_chapters_prompt(kind, &changed_since_chapters);
+                let prompt = redo_story_prompt(kind, &changed_since_chapters);
                 row.child(
                     div()
                         .id("zzed-review-chapters-outdated")
                         .tooltip(Tooltip::text(format!(
-                            "{count} {} changed since the chapters were made. \
-                             They still work, but may be missing changes.",
+                            "{count} {} changed since the story was built. \
+                             Its chapters still work, but may be missing changes.",
                             if count == 1 { "file" } else { "files" }
                         )))
                         .child(
@@ -1255,18 +1200,15 @@ fn render_story_row(
                                 .color(Color::Warning),
                         ),
                 )
-                .child(
-                    Button::new("zzed-review-redo-chapters", "Redo chapters")
-                        .label_size(LabelSize::Small)
-                        .start_icon(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall))
-                        .tooltip(Tooltip::text(
-                            "Ask the agent to update the chapters for what changed. \
-                             The prompt waits in its message box for you to send.",
-                        ))
-                        .on_click(move |_, window, cx| {
-                            ask_agent(prompt.clone(), thread.clone(), window, cx)
-                        }),
-                )
+                .child(render_ask_button(
+                    "zzed-review-redo-story",
+                    "Redo story",
+                    "Ask an agent to update the story for what changed. \
+                     The prompt waits in the chat's message box for you to send.",
+                    AskStyles::None,
+                    workspace,
+                    ask_agent(prompt),
+                ))
             })
             .when_some(
                 active_chapter.and_then(|chapter| chapter.note.clone()),
@@ -1347,7 +1289,9 @@ fn explain_scope(kind: ZzedReviewDiffKind, paths: &[String], command: Option<Str
     let how = match (kind, command) {
         (_, Some(command)) => format!("\n\nSee them with `{command}`."),
         (ZzedReviewDiffKind::AgentEdits, None) => {
-            "\n\nThese are the edits you made in this chat.".to_string()
+            "\n\nAn agent made these edits, maybe you in this chat. If you don't know them, read \
+             the files."
+                .to_string()
         }
         _ => String::new(),
     };
@@ -1373,146 +1317,59 @@ fn explain_scope(kind: ZzedReviewDiffKind, paths: &[String], command: Option<Str
     )
 }
 
-/// "Explain N files", with a menu for the style and where the answer goes.
+/// Names the files on the chip: the one file, or how many.
+fn explain_label(paths: &[String]) -> String {
+    match paths {
+        [path] => path.rsplit('/').next().unwrap_or(path).to_string(),
+        paths => format!("{} files", paths.len()),
+    }
+}
+
+/// "Explain N files", which asks for the style and chat first.
 fn render_explain_button(
     shown: usize,
-    scope: String,
-    thread: Option<String>,
-    chat_title: Option<SharedString>,
-    cx: &App,
+    prompt: String,
+    label: String,
+    workspace: Option<WeakEntity<Workspace>>,
 ) -> AnyElement {
-    use editor::zzed_explain::{ExplainAnswerIn, ExplainCode, explain_choices, explain_menu};
-    let choices = explain_choices(cx);
-    let chat_label = match &chat_title {
-        Some(title) => format!(
-            "“{}”",
-            util::truncate_and_trailoff(title, MAX_THREAD_TITLE_CHARS)
-        ),
-        None => "The agent panel's chat".to_string(),
-    };
-    let destination = match choices.answer_in {
-        ExplainAnswerIn::SideTab => "a side tab".to_string(),
-        ExplainAnswerIn::Chat => chat_label.clone(),
-    };
-    let explain = {
-        move |style: Option<String>, window: &mut Window, cx: &mut App| {
-            window.dispatch_action(
-                Box::new(ExplainCode {
-                    style,
-                    answer_in: None,
-                    scope: Some(scope.clone()),
-                    thread: thread.clone(),
-                }),
-                cx,
-            );
-        }
-    };
-    h_flex()
-        .child(
-            Button::new(
-                "zzed-review-explain",
-                if shown == 1 {
-                    "Explain 1 file".to_string()
-                } else {
-                    format!("Explain {shown} files")
-                },
-            )
-            .label_size(LabelSize::Small)
-            .start_icon(Icon::new(IconName::ZedAssistant).size(IconSize::XSmall))
-            .tooltip(Tooltip::text(format!(
-                "Ask the agent to explain the files shown, {} style, answered in {destination}",
-                choices.style
-            )))
-            .on_click({
-                let explain = explain.clone();
-                move |_, window, cx| explain(None, window, cx)
-            }),
-        )
-        .child(
-            PopoverMenu::new("zzed-review-explain-options")
-                .trigger(
-                    IconButton::new("zzed-review-explain-options-trigger", IconName::ChevronDown)
-                        .icon_size(IconSize::XSmall)
-                        .tooltip(Tooltip::text("Explain style and where the answer goes")),
-                )
-                .menu(move |window, cx| {
-                    let explain = explain.clone();
-                    let chat_label = chat_label.clone();
-                    Some(ContextMenu::build(window, cx, move |menu, _, cx| {
-                        explain_menu(menu.header("Explain"), chat_label.into(), explain, cx)
-                    }))
-                }),
-        )
-        .into_any_element()
+    let scope = ExplainScope { prompt, label };
+    render_ask_button(
+        "zzed-review-explain",
+        if shown == 1 {
+            "Explain 1 file".to_string()
+        } else {
+            format!("Explain {shown} files")
+        },
+        "Ask an agent to explain the files shown. \
+         The request waits in the chat's message box for you to send.",
+        AskStyles::Explain,
+        workspace,
+        move |choice, window, cx| {
+            let action = ExplainCode {
+                style: Some(choice.style.to_string()),
+                scope: Some(scope.clone()),
+                thread: Some(choice.thread.to_string()),
+            };
+            window.dispatch_action(Box::new(action), cx);
+        },
+    )
 }
 
-fn ask_agent(prompt: String, thread: Option<String>, window: &mut Window, cx: &mut App) {
-    window.dispatch_action(Box::new(ZzedAskAgent { prompt, thread }), cx);
+/// Fills in `prompt` in the chosen chat.
+fn ask_agent(prompt: String) -> impl Fn(AskChoice, &mut Window, &mut App) {
+    move |choice, window, cx| {
+        let action = ZzedAskAgent {
+            prompt: prompt.clone(),
+            thread: Some(choice.thread.to_string()),
+        };
+        window.dispatch_action(Box::new(action), cx);
+    }
 }
 
-/// Names the chat the bar's prompts go to, and lets the user pick another.
-fn render_thread_target(
-    target: Option<ZzedAgentThread>,
-    threads: Vec<ZzedAgentThread>,
-    toolbar: WeakEntity<ZzedReviewToolbar>,
-) -> AnyElement {
-    let label = match &target {
-        Some(target) => format!(
-            "To “{}”",
-            util::truncate_and_trailoff(&target.title, MAX_THREAD_TITLE_CHARS)
-        ),
-        None => "To the agent panel".to_string(),
-    };
-    let target_key = target.map(|target| target.key);
-    PopoverMenu::new("zzed-review-thread-target")
-        .trigger(
-            Button::new("zzed-review-thread-target-trigger", label)
-                .label_size(LabelSize::Small)
-                .color(Color::Muted)
-                .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall))
-                .tooltip(Tooltip::text("The agent chat the review prompts go to")),
-        )
-        .menu(move |window, cx| {
-            let threads = threads.clone();
-            let target_key = target_key.clone();
-            let toolbar = toolbar.clone();
-            Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                if threads.is_empty() {
-                    return menu.label("No agent chat is open");
-                }
-                for thread in threads {
-                    let toolbar = toolbar.clone();
-                    let label = if thread.is_current {
-                        format!("{} (last used)", thread.title)
-                    } else {
-                        thread.title.to_string()
-                    };
-                    let key = (!thread.is_current).then(|| thread.key.clone());
-                    menu = menu.toggleable_entry(
-                        label,
-                        target_key.as_ref() == Some(&thread.key),
-                        IconPosition::Start,
-                        None,
-                        move |_, cx| {
-                            toolbar
-                                .update(cx, |toolbar, cx| {
-                                    toolbar.pinned_thread = key.clone();
-                                    cx.notify();
-                                })
-                                .log_err();
-                        },
-                    );
-                }
-                menu
-            }))
-        })
-        .into_any_element()
-}
-
-fn build_chapters_prompt(kind: ZzedReviewDiffKind) -> String {
+fn build_story_prompt(kind: ZzedReviewDiffKind) -> String {
     format!(
-        "Split the {} into review chapters with the `set_review_chapters` tool \
-         (diff: \"{}\"). Each chapter is one part of the story of this change, \
+        "Tell the {} as a story: split it into chapters with the \
+         `set_review_chapters` tool (diff: \"{}\"). Each chapter is one part, \
          such as the data model, the API or the UI, with its files in reading \
          order and a one-line note on what to look for. Order the chapters so \
          each builds on the ones before it.",
@@ -1521,7 +1378,7 @@ fn build_chapters_prompt(kind: ZzedReviewDiffKind) -> String {
     )
 }
 
-fn redo_chapters_prompt(kind: ZzedReviewDiffKind, changed: &[String]) -> String {
+fn redo_story_prompt(kind: ZzedReviewDiffKind, changed: &[String]) -> String {
     const LISTED: usize = 20;
     let mut files = changed
         .iter()
@@ -1532,8 +1389,8 @@ fn redo_chapters_prompt(kind: ZzedReviewDiffKind, changed: &[String]) -> String 
         files.push(format!("- and {} more", changed.len() - LISTED));
     }
     format!(
-        "The {} changed since you made the review chapters. These files were \
-         added, removed or edited:\n{}\n\nUpdate the chapters with \
+        "The {} changed since you built the review story. These files were \
+         added, removed or edited:\n{}\n\nUpdate its chapters with \
          `set_review_chapters` (diff: \"{}\"), keeping the ones that still fit.",
         kind.description(),
         files.join("\n"),
@@ -2144,7 +2001,10 @@ mod tests {
         assert!(scope.starts_with("Explain the staged changes in this file:"));
         assert!(!scope.contains("track"));
         let scope = explain_scope(ZzedReviewDiffKind::AgentEdits, &files[..1], None);
-        assert!(scope.ends_with("These are the edits you made in this chat."));
+        assert!(scope.ends_with(
+            "An agent made these edits, maybe you in this chat. If you don't know them, read \
+             the files."
+        ));
     }
 
     #[gpui::test]

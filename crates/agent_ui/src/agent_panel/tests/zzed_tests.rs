@@ -301,7 +301,7 @@ async fn test_zzed_discuss_a_pattern(cx: &mut TestAppContext) {
         workspace.add_panel(panel.clone(), window, cx);
     });
     open_thread_with_custom_connection(&panel, StubAgentConnection::new(), &mut cx);
-    let choices = cx.read(editor::zzed_explain::explain_choices);
+    let style = cx.read(editor::zzed_explain::last_explain_style);
     let discuss = |thread: Option<&str>, cx: &mut VisualTestContext| {
         workspace.update_in(cx, |workspace, window, cx| {
             let thread = thread.map(str::to_string);
@@ -327,55 +327,100 @@ async fn test_zzed_discuss_a_pattern(cx: &mut TestAppContext) {
     let tabs = count_tabs(&cx);
     discuss(None, &mut cx);
     assert_eq!(count_tabs(&cx), tabs + 1);
-    let after = cx.read(editor::zzed_explain::explain_choices);
     assert_eq!(
-        (after.style, after.answer_in),
-        (choices.style, choices.answer_in),
-        "discussing doesn't change where explanations go"
+        cx.read(editor::zzed_explain::last_explain_style),
+        style,
+        "discussing doesn't change the style for explanations"
     );
 }
 
 #[gpui::test]
-async fn test_zzed_explain_in_chat_fills_in_the_prompt(cx: &mut TestAppContext) {
-    let (panel, mut cx) = setup_panel(cx).await;
+async fn test_zzed_explain_adds_a_chip_to_the_confirmed_chat(cx: &mut TestAppContext) {
+    let (panel, mut cx) = setup_visible_panel(cx).await;
     cx.update(|_, cx| zzed_thread_tab::init(cx));
     let workspace = panel
         .read_with(&cx, |panel, _| panel.workspace.upgrade())
         .expect("workspace");
-    workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.add_panel(panel.clone(), window, cx);
-    });
     open_thread_with_custom_connection(&panel, StubAgentConnection::new(), &mut cx);
-    let view = panel.read_with(&cx, |panel, _| {
-        panel.active_conversation_view().expect("view").clone()
+    let set_panel_title = |title: &'static str, cx: &mut VisualTestContext| {
+        let thread = panel.read_with(cx, |panel, cx| {
+            let view = panel.active_conversation_view().expect("view");
+            let thread_view = view.read(cx).active_thread().expect("loaded thread");
+            thread_view.read(cx).thread.clone()
+        });
+        thread
+            .update(cx, |thread, cx| thread.set_title(title.into(), cx))
+            .detach();
+        cx.run_until_parked();
+    };
+    let panel_view = |cx: &VisualTestContext| {
+        panel.read_with(cx, |panel, _| {
+            panel.active_conversation_view().expect("view").clone()
+        })
+    };
+    let composer_text = |view: &Entity<ConversationView>, cx: &VisualTestContext| {
+        cx.read(|cx| {
+            let thread_view = view.read(cx).active_thread().expect("loaded thread");
+            thread_view.read(cx).message_editor.read(cx).text(cx)
+        })
+    };
+    set_panel_title("Tab chat", &mut cx);
+    let tab_view = panel_view(&cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        zzed_thread_tab::open_active_panel_thread_in_tab(workspace, window, cx);
     });
+    cx.run_until_parked();
+    open_thread_with_custom_connection(&panel, StubAgentConnection::new(), &mut cx);
+    set_panel_title("Panel chat", &mut cx);
+    let panel_view = panel_view(&cx);
+    cx.update(|_, cx| zzed_thread_tab::note_panel_thread_focused(cx));
 
     let action = editor::zzed_explain::ExplainCode {
-        style: Some("Caveman".into()),
-        answer_in: Some(editor::zzed_explain::ExplainAnswerIn::Chat),
-        scope: Some("Explain the staged changes in this file:\n- a.rs".into()),
-        thread: None,
+        scope: Some(editor::zzed_explain::ExplainScope {
+            prompt: "Explain the staged changes in this file:\n- a.rs".into(),
+            label: "a.rs".into(),
+        }),
+        ..Default::default()
     };
     workspace.update_in(&mut cx, |workspace, window, cx| {
         zzed_thread_tab::zzed_explain::explain_code(workspace, &action, window, cx)
     });
     cx.run_until_parked();
 
-    let text = cx.read(|cx| {
-        let thread_view = view.read(cx).active_thread().expect("loaded thread");
-        thread_view.read(cx).message_editor.read(cx).text(cx)
-    });
+    let click = |selector: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+    };
+    click("MENU_ITEM-Caveman", &mut cx);
+    click("MENU_ITEM-Tab chat", &mut cx);
+    assert_eq!(
+        composer_text(&tab_view, &cx),
+        "",
+        "nothing before confirming"
+    );
+    click("zzed-ask-confirm", &mut cx);
+
+    let text = composer_text(&tab_view, &cx);
     assert!(
         text.starts_with(
             "Explain the staged changes in this file:\n- a.rs\n\nExplain it caveman style"
         ),
         "{text}"
     );
-    let choices = cx.read(editor::zzed_explain::explain_choices);
-    assert_eq!(choices.style, "Caveman");
-    assert_eq!(
-        choices.answer_in,
-        editor::zzed_explain::ExplainAnswerIn::Chat
+    assert_eq!(composer_text(&panel_view, &cx), "");
+    assert_eq!(cx.read(editor::zzed_explain::last_explain_style), "Caveman");
+    assert!(
+        cx.debug_bounds("zzed-ask-confirm").is_none(),
+        "the menu closes"
+    );
+    let message_box = cx.read(|cx| {
+        let thread_view = tab_view.read(cx).active_thread().expect("loaded thread");
+        thread_view.read(cx).message_editor.focus_handle(cx)
+    });
+    assert!(
+        cx.update(|window, cx| message_box.contains_focused(window, cx)),
+        "the chat's message box is ready to send from"
     );
 }
 
@@ -390,62 +435,57 @@ async fn test_zzed_explain_text_selected_in_a_chat(cx: &mut TestAppContext) {
     connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
         acp::ContentChunk::new("idempotent retries".into()),
     )]);
-    open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+    open_thread_with_custom_connection(&panel, connection, &mut cx);
     send_message(&panel, &mut cx);
     cx.run_until_parked();
     let view = panel.read_with(&cx, |panel, _| {
         panel.active_conversation_view().expect("view").clone()
     });
 
-    let select_word_and_explain = |cx: &mut VisualTestContext| {
-        let bounds = cx
-            .debug_bounds("message-content-1-0-0")
-            .expect("agent reply");
-        let position = bounds.origin + gpui::point(px(12.), bounds.size.height / 2.);
-        cx.simulate_event(gpui::MouseDownEvent {
-            position,
-            button: gpui::MouseButton::Left,
-            modifiers: gpui::Modifiers::default(),
-            click_count: 2,
-            first_mouse: false,
-        });
-        cx.simulate_mouse_up(
-            position,
-            gpui::MouseButton::Left,
-            gpui::Modifiers::default(),
-        );
-        cx.run_until_parked();
-        let explain = cx.debug_bounds("explain-selection").expect("Explain");
-        cx.simulate_click(explain.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-    };
-
-    let set_answer_in = |answer_in, cx: &mut VisualTestContext| {
-        cx.update(|_, cx| {
-            let mut choices = editor::zzed_explain::explain_choices(cx);
-            choices.answer_in = answer_in;
-            editor::zzed_explain::remember_explain_choices(choices, cx);
-        });
-    };
-    set_answer_in(editor::zzed_explain::ExplainAnswerIn::Chat, &mut cx);
-    select_word_and_explain(&mut cx);
-    let text = cx.read(|cx| {
-        let thread_view = view.read(cx).active_thread().expect("loaded thread");
-        thread_view.read(cx).message_editor.read(cx).text(cx)
-    });
-    assert!(
-        text.starts_with("Explain this part of an agent's reply:\n\n> idempotent\n\nExplain it"),
-        "{text}"
-    );
-
-    connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
-        acp::ContentChunk::new("explained".into()),
-    )]);
     let count_tabs = |cx: &VisualTestContext| {
         workspace.read_with(cx, |workspace, cx| workspace.items(cx).count())
     };
+    let composer_text = |cx: &VisualTestContext| {
+        cx.read(|cx| {
+            let thread_view = view.read(cx).active_thread().expect("loaded thread");
+            thread_view.read(cx).message_editor.read(cx).text(cx)
+        })
+    };
     let tabs = count_tabs(&cx);
-    set_answer_in(editor::zzed_explain::ExplainAnswerIn::SideTab, &mut cx);
-    select_word_and_explain(&mut cx);
-    assert_eq!(count_tabs(&cx), tabs + 1, "the answer opens in a side tab");
+
+    let bounds = cx
+        .debug_bounds("message-content-1-0-0")
+        .expect("agent reply");
+    let position = bounds.origin + gpui::point(px(12.), bounds.size.height / 2.);
+    cx.simulate_event(gpui::MouseDownEvent {
+        position,
+        button: gpui::MouseButton::Left,
+        modifiers: gpui::Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(
+        position,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    let explain = cx.debug_bounds("explain-selection").expect("Explain");
+    cx.simulate_click(explain.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(composer_text(&cx), "", "nothing before picking a style");
+
+    let style = cx.debug_bounds("MENU_ITEM-Simpler").expect("style picker");
+    cx.simulate_click(style.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let text = composer_text(&cx);
+    assert!(
+        text.starts_with("Explain this part of this chat:\n\n> idempotent\n\nExplain it simply"),
+        "{text}"
+    );
+    assert!(
+        cx.debug_bounds("MENU_ITEM-Simpler").is_none(),
+        "the picker closes"
+    );
+    assert_eq!(count_tabs(&cx), tabs, "it stays in the same chat");
 }

@@ -1,7 +1,9 @@
 //! Zzed: "Explain" asks an agent to explain code, from the editor's context
 //! menu (the selection), a diff view's review bar (the files it shows) or text
-//! selected in an agent chat. The style and where the answer goes are remembered across restarts. `agent_ui`
-//! handles [`ExplainCode`], since this crate can't depend on it.
+//! selected in an agent chat. The user picks a style, and a chat unless the
+//! text is from one, and the request waits as a chip in its message box. The last style is remembered across
+//! restarts. `agent_ui` handles [`ExplainCode`], since this crate can't depend
+//! on it.
 
 use db::kvp::KeyValueStore;
 use gpui::{Action, App, AppContext as _, Global, SharedString, TaskExt as _};
@@ -101,81 +103,67 @@ pub fn explain_style_instruction(name: &str, cx: &App) -> SharedString {
         .unwrap_or_default()
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ExplainAnswerIn {
-    /// A new tab, forked from the chat where the agent can, so the main chat stays clean.
-    #[default]
-    SideTab,
-    /// The chat itself, with the prompt filled in for the user to send.
-    Chat,
+/// What to explain when it isn't the editor's selection.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct ExplainScope {
+    /// Written for the agent.
+    pub prompt: String,
+    /// A few words for the chip.
+    pub label: String,
 }
 
-/// Asks an agent to explain the selected code.
+/// Asks an agent to explain the selected code, in the style and chat you pick.
+/// The request waits in the chat's message box for you to send.
 #[derive(Clone, Default, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = agent)]
 #[serde(deny_unknown_fields)]
 pub struct ExplainCode {
-    /// One of the style names; the last one used when unset.
+    /// One of the style names, picked when the menu opens; the last one used when unset.
     #[serde(default)]
     pub style: Option<String>,
-    /// Where the answer goes; the last choice when unset.
-    #[serde(default)]
-    pub answer_in: Option<ExplainAnswerIn>,
-    /// What to explain, written for the agent; the editor's selection when unset.
+    /// What to explain; the editor's selection when unset.
     #[serde(default)]
     #[schemars(skip)]
-    pub scope: Option<String>,
-    /// The chat to use, as the review bar names it; the last used chat when unset.
+    pub scope: Option<ExplainScope>,
+    /// The chat to use, as the review bar names it; asks when it or the style is unset.
     #[serde(default)]
     #[schemars(skip)]
     pub thread: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ExplainChoices {
-    pub style: String,
-    pub answer_in: ExplainAnswerIn,
+struct RememberedExplainStyle {
+    style: String,
 }
 
-impl Default for ExplainChoices {
-    fn default() -> Self {
-        Self {
-            style: BUILT_IN_STYLES[0].0.to_string(),
-            answer_in: ExplainAnswerIn::default(),
-        }
-    }
-}
-
-struct RememberedExplainChoices(ExplainChoices);
-
-impl Global for RememberedExplainChoices {}
+impl Global for RememberedExplainStyle {}
 
 const EXPLAIN_CHOICES_KEY: &str = "zzed_explain_choices";
 
-pub fn explain_choices(cx: &App) -> ExplainChoices {
-    if let Some(remembered) = cx.try_global::<RememberedExplainChoices>() {
-        return remembered.0.clone();
+pub fn last_explain_style(cx: &App) -> String {
+    if let Some(remembered) = cx.try_global::<RememberedExplainStyle>() {
+        return remembered.style.clone();
     }
     KeyValueStore::global(cx)
         .read_kvp(EXPLAIN_CHOICES_KEY)
         .log_err()
         .flatten()
-        .and_then(|value| serde_json::from_str(&value).log_err())
-        .unwrap_or_default()
+        .and_then(|value| serde_json::from_str::<RememberedExplainStyle>(&value).log_err())
+        .map(|remembered| remembered.style)
+        .unwrap_or_else(|| BUILT_IN_STYLES[0].0.to_string())
 }
 
-pub fn remember_explain_choices(choices: ExplainChoices, cx: &mut App) {
-    if cx
-        .try_global::<RememberedExplainChoices>()
-        .is_some_and(|remembered| remembered.0 == choices)
-    {
+pub fn remember_explain_style(style: &str, cx: &mut App) {
+    let remembered = RememberedExplainStyle {
+        style: style.to_string(),
+    };
+    if cx.try_global::<RememberedExplainStyle>() == Some(&remembered) {
         return;
     }
-    let Some(value) = serde_json::to_string(&choices).log_err() else {
+    let Some(value) = serde_json::to_string(&remembered).log_err() else {
         return;
     };
-    cx.set_global(RememberedExplainChoices(choices));
+    cx.set_global(remembered);
     let store = KeyValueStore::global(cx);
     cx.background_spawn(async move {
         store
@@ -185,49 +173,22 @@ pub fn remember_explain_choices(choices: ExplainChoices, cx: &mut App) {
     .detach_and_log_err(cx);
 }
 
-/// Adds the styles, which explain right away, and the choice of where answers go.
+/// Adds the styles, with the last one used ticked. Picking one calls `explain`.
 pub fn explain_menu(
     mut menu: ContextMenu,
-    chat_label: SharedString,
-    explain: impl Fn(Option<String>, &mut Window, &mut App) + Clone + 'static,
+    explain: impl Fn(&str, &mut Window, &mut App) + Clone + 'static,
     cx: &App,
 ) -> ContextMenu {
-    let choices = explain_choices(cx);
+    let last_style = last_explain_style(cx);
     for style in explain_styles(cx) {
         let explain = explain.clone();
         let name = style.name;
         menu = menu.toggleable_entry(
             name.clone(),
-            choices.style == name.as_ref(),
+            last_style == name.as_ref(),
             IconPosition::Start,
             None,
-            move |window, cx| explain(Some(name.to_string()), window, cx),
-        );
-    }
-    menu = menu.separator().header("Answer in");
-    for (label, answer_in) in [
-        (
-            SharedString::new_static("Side tab"),
-            ExplainAnswerIn::SideTab,
-        ),
-        (chat_label, ExplainAnswerIn::Chat),
-    ] {
-        let style = choices.style.clone();
-        menu = menu.toggleable_entry(
-            label,
-            choices.answer_in == answer_in,
-            IconPosition::Start,
-            None,
-            move |_, cx| {
-                remember_explain_choices(
-                    ExplainChoices {
-                        style: style.clone(),
-                        answer_in,
-                    },
-                    cx,
-                );
-                cx.refresh_windows();
-            },
+            move |window, cx| explain(&name, window, cx),
         );
     }
     menu

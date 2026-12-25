@@ -8,7 +8,7 @@ use serde::Deserialize;
 use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
 
 use super::*;
-use crate::agent_panel::zzed_thread_tab::{ask_agent, zzed_explain::explain_in_side_tab};
+use crate::agent_panel::zzed_thread_tab::{ask_agent, zzed_explain::ask_in_side_tab};
 use crate::conversation_view::open_link;
 
 /// What the agent passed to `journal_note`; see `zzed_journal_tools`.
@@ -325,8 +325,7 @@ pub(super) fn discuss_menu(
         })
 }
 
-/// Asks in a side tab, or fills in the prompt of the chat `thread` names. Not
-/// `ExplainCode`, which would remember the choice as the one for explanations.
+/// Asks in a side tab, or fills in the prompt of the chat `thread` names.
 pub(crate) fn discuss_pattern(
     workspace: &mut Workspace,
     pattern: &str,
@@ -339,7 +338,7 @@ pub(crate) fn discuss_pattern(
         ask_agent(workspace, &ZzedAskAgent { prompt, thread }, window, cx);
     } else {
         let title = SharedString::from(format!("Discuss: {pattern}"));
-        explain_in_side_tab(workspace, Some(title), prompt, None, None, window, cx);
+        ask_in_side_tab(workspace, title, prompt, window, cx);
     }
 }
 

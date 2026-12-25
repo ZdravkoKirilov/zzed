@@ -1,31 +1,40 @@
 //! Zzed: handles `agent::ExplainCode`, from the editor's "Explain Selection"
-//! or a diff view's review bar, and "Explain" for text selected in a chat. The answer goes to a side tab, an ephemeral
-//! chat forked from the current one where its agent can fork (so the agent
-//! still knows why it made the change), or to a chat itself, where the prompt
-//! waits to be sent. Side tabs offer to explain again in another style.
+//! or a diff view's review bar, and "Explain" for text selected in a chat. The
+//! user picks a style, and a chat unless the text is from one; the request then
+//! waits as a chip in that chat's message box, as "Reply" does.
+//!
+//! Also asks in side tabs, ephemeral chats forked from the current one where
+//! its agent can fork, which the pattern journal's "Discuss" uses.
 
 use std::collections::HashSet;
 
 use agent_client_protocol::v2::schema as acp;
+use editor::Editor;
 use editor::zzed_explain::{
-    ExplainAnswerIn, ExplainChoices, ExplainCode, explain_choices, explain_style_instruction,
-    explain_styles, remember_explain_choices,
+    ExplainCode, ExplainScope, explain_style_instruction, explain_styles, last_explain_style,
+    remember_explain_style,
 };
 use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
-use gpui::{AnyElement, App, Context, Entity, Global, SharedString, TaskExt as _, Window};
-use language::{Point, ToPoint as _};
-use ui::{Tooltip, prelude::*};
-use workspace::{Toast, Workspace, notifications::NotificationId};
+use git_ui::zzed_ask_menu::{AskStyles, build_ask_menu};
+use gpui::{
+    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Global,
+    Pixels, Point, SharedString, Subscription, TaskExt as _, Window, anchored, px,
+};
+use language::ToPoint as _;
+use ui::{ContextMenu, Tooltip, prelude::*};
+use util::ResultExt as _;
+use workspace::{Item as _, ModalView, Toast, Workspace, notifications::NotificationId};
 
+use super::zzed_thread_target::{threads_in, update_message_editor};
 use super::{add_tab, set_ephemeral};
 use crate::agent_panel::AgentPanel;
 use crate::agent_panel::zzed_fork_thread::start_fork;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
 use crate::thread_metadata_store::ThreadId;
-use crate::zzed_quote::quote_chip_text;
+use crate::zzed_quote::{chip_label, insert_chip, quote_chip_text};
 use crate::{Agent, AgentInitialContent, AgentThreadSource, ConversationView};
 
-/// Side tabs that hold an explanation, which get "explain again" buttons.
+/// Side tabs opened by [`ask_in_side_tab`], which get "explain again" buttons.
 #[derive(Default)]
 struct ExplainThreads(HashSet<ThreadId>);
 
@@ -40,12 +49,11 @@ pub(crate) fn explain_code(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let choices = choose(action.style.clone(), action.answer_in, cx);
-    let Some(scope) = action
-        .scope
-        .clone()
-        .or_else(|| selected_code(workspace, window, cx))
-    else {
+    let selected = match action.scope.clone() {
+        Some(scope) => Some((scope, None)),
+        None => selected_code(workspace, window, cx),
+    };
+    let Some((scope, position)) = selected else {
         struct NothingToExplain;
         workspace.show_toast(
             Toast::new(
@@ -57,107 +65,156 @@ pub(crate) fn explain_code(
         );
         return;
     };
-    explain(
-        workspace,
-        scope,
-        None,
-        choices,
-        action.thread.clone(),
+    if let Some((style, thread)) = action.style.as_deref().zip(action.thread.as_deref()) {
+        add_explain_chip_to_thread(workspace, scope, style, thread, window, cx);
+        return;
+    }
+
+    let weak_workspace = workspace.weak_handle();
+    let menu = build_ask_menu(
+        threads_in(workspace, cx),
+        AskStyles::Explain,
+        action.style.clone(),
+        move |choice, window, cx| {
+            weak_workspace
+                .update(cx, |workspace, cx| {
+                    add_explain_chip_to_thread(
+                        workspace,
+                        scope.clone(),
+                        &choice.style,
+                        &choice.thread,
+                        window,
+                        cx,
+                    );
+                })
+                .log_err();
+        },
         window,
         cx,
     );
+    workspace.toggle_modal(window, cx, |_, cx| {
+        ExplainMenuModal::new(menu, position, cx)
+    });
 }
 
-/// Explains `quote`, selected in `message` of `conversation`.
-pub(crate) fn explain_chat_selection(
-    workspace: &mut Workspace,
-    conversation: &Entity<ConversationView>,
-    quote: &str,
-    message: &str,
-    action: &ExplainCode,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let choices = choose(action.style.clone(), action.answer_in, cx);
-    let thread = super::zzed_thread_target::key_for_conversation(workspace, conversation, cx);
-    explain(
-        workspace,
-        chat_selection_scope(quote),
-        chat_selection_context(quote, message),
-        choices,
-        thread,
-        window,
-        cx,
-    );
+/// The style and chat menu when no button opens it: at the cursor of the
+/// editor whose selection it's about, or centered.
+struct ExplainMenuModal {
+    menu: Entity<ContextMenu>,
+    position: Option<Point<Pixels>>,
+    _dismiss_subscription: Subscription,
 }
 
-fn chat_selection_scope(quote: &str) -> String {
-    format!(
-        "Explain this part of an agent's reply:\n\n{}",
-        quote_chip_text(quote, "")
-    )
-}
-
-/// The message around the quote, for an agent that can't see the chat.
-fn chat_selection_context(quote: &str, message: &str) -> Option<String> {
-    (quote.trim() != message.trim()).then(|| {
-        format!(
-            "For context, the message it's from:\n\n{}",
-            quote_chip_text(message, "")
-        )
-    })
-}
-
-/// Fills in what the user didn't pick with their last choices, and remembers the result.
-fn choose(
-    style: Option<String>,
-    answer_in: Option<ExplainAnswerIn>,
-    cx: &mut App,
-) -> ExplainChoices {
-    let remembered = explain_choices(cx);
-    let choices = ExplainChoices {
-        style: style.unwrap_or(remembered.style),
-        answer_in: answer_in.unwrap_or(remembered.answer_in),
-    };
-    remember_explain_choices(choices.clone(), cx);
-    choices
-}
-
-/// `context` is only sent to an agent that starts without the chat's history.
-fn explain(
-    workspace: &mut Workspace,
-    scope: String,
-    context: Option<String>,
-    choices: ExplainChoices,
-    thread: Option<String>,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let prompt = format!(
-        "{scope}\n\n{} {OVERVIEW_INSTRUCTION}",
-        explain_style_instruction(&choices.style, cx)
-    );
-    match choices.answer_in {
-        ExplainAnswerIn::Chat => {
-            let action = git_ui::zzed_review_view::ZzedAskAgent { prompt, thread };
-            super::zzed_thread_target::ask_agent(workspace, &action, window, cx);
+impl ExplainMenuModal {
+    fn new(
+        menu: Entity<ContextMenu>,
+        position: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let dismiss_subscription =
+            cx.subscribe(&menu, |_, _, _: &DismissEvent, cx| cx.emit(DismissEvent));
+        Self {
+            menu,
+            position,
+            _dismiss_subscription: dismiss_subscription,
         }
-        ExplainAnswerIn::SideTab => explain_in_side_tab(
-            workspace,
-            None,
-            prompt,
-            context,
-            thread.as_deref(),
-            window,
-            cx,
-        ),
     }
 }
 
-/// The selection as Markdown code blocks headed by their file and lines.
-fn selected_code(workspace: &Workspace, window: &Window, cx: &mut App) -> Option<String> {
+impl EventEmitter<DismissEvent> for ExplainMenuModal {}
+impl ModalView for ExplainMenuModal {}
+
+impl Focusable for ExplainMenuModal {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.menu.focus_handle(cx)
+    }
+}
+
+impl Render for ExplainMenuModal {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        match self.position {
+            Some(position) => anchored()
+                .position(position)
+                .snap_to_window_with_margin(px(8.))
+                .child(self.menu.clone())
+                .into_any_element(),
+            None => self.menu.clone().into_any_element(),
+        }
+    }
+}
+
+fn add_explain_chip_to_thread(
+    workspace: &mut Workspace,
+    scope: ExplainScope,
+    style: &str,
+    thread: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let style = style.to_string();
+    update_message_editor(
+        workspace,
+        Some(thread),
+        move |message_editor, window, cx| {
+            let editor = message_editor.editor().clone();
+            insert_explain_chip(&editor, &scope, &style, window, cx);
+        },
+        window,
+        cx,
+    );
+}
+
+/// Adds the chip for explaining `quote` to the chat it was selected in.
+pub(crate) fn insert_chat_explain_chip(
+    editor: &Entity<Editor>,
+    quote: &str,
+    style: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let scope = ExplainScope {
+        prompt: format!(
+            "Explain this part of this chat:\n\n{}",
+            quote_chip_text(quote, "")
+        ),
+        label: quote.to_string(),
+    };
+    insert_explain_chip(editor, &scope, style, window, cx);
+}
+
+fn insert_explain_chip(
+    editor: &Entity<Editor>,
+    scope: &ExplainScope,
+    style: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    remember_explain_style(style, cx);
+    let prompt = format!(
+        "{}\n\n{} {OVERVIEW_INSTRUCTION}",
+        scope.prompt,
+        explain_style_instruction(style, cx)
+    );
+    let label = chip_label(&format!("Explain ({style}): {}", scope.label));
+    insert_chip(editor, prompt, label, IconName::ZedAssistant, window, cx);
+}
+
+/// The selection as Markdown code blocks headed by their file and lines, and
+/// where to open a menu about it.
+fn selected_code(
+    workspace: &Workspace,
+    window: &Window,
+    cx: &mut App,
+) -> Option<(ExplainScope, Option<Point<Pixels>>)> {
     let source = AgentContextSource::from_focused(workspace, window, cx)
         .or_else(|| AgentContextSource::from_active(workspace, cx))?;
+    let position = match &source {
+        AgentContextSource::Editor(editor) => editor
+            .upgrade()
+            .and_then(|editor| editor.read(cx).pixel_position_of_cursor(cx)),
+        AgentContextSource::TerminalView(_) | AgentContextSource::TerminalPanel => None,
+    }
+    .map(|position| position + gpui::point(px(0.), window.line_height()));
     let blocks = match source.read_selection(workspace, false, cx)? {
         AgentContextSelection::Editor(ranges) => ranges
             .into_iter()
@@ -174,18 +231,40 @@ fn selected_code(workspace: &Workspace, window: &Window, cx: &mut App) -> Option
                     .map(|file| file.path().display(file.path_style(cx)).to_string())
                     .unwrap_or_else(|| "untitled".to_string());
                 let lines = line_label(start, end);
-                Some(format!("`{path}` {lines}:\n```\n{}\n```", text.trim_end()))
+                let file_name = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+                Some((
+                    format!("{file_name}, {lines}"),
+                    format!("`{path}` {lines}:\n```\n{}\n```", text.trim_end()),
+                ))
             })
             .collect::<Vec<_>>(),
         AgentContextSelection::Terminal(texts) => texts
             .into_iter()
-            .map(|text| format!("Terminal output:\n```\n{}\n```", text.trim_end()))
+            .map(|text| {
+                (
+                    "terminal output".to_string(),
+                    format!("Terminal output:\n```\n{}\n```", text.trim_end()),
+                )
+            })
             .collect(),
     };
-    (!blocks.is_empty()).then(|| format!("Explain this code:\n\n{}", blocks.join("\n\n")))
+    let label = match blocks.as_slice() {
+        [] => return None,
+        [(label, _)] => label.clone(),
+        blocks => format!("{} selections", blocks.len()),
+    };
+    let blocks = blocks
+        .into_iter()
+        .map(|(_, block)| block)
+        .collect::<Vec<_>>();
+    let scope = ExplainScope {
+        prompt: format!("Explain this code:\n\n{}", blocks.join("\n\n")),
+        label,
+    };
+    Some((scope, position))
 }
 
-fn line_label(start: Point, end: Point) -> String {
+fn line_label(start: language::Point, end: language::Point) -> String {
     // A selection that ends at the start of a line doesn't include that line.
     let last_row = if end.column == 0 && end.row > start.row {
         end.row - 1
@@ -199,56 +278,25 @@ fn line_label(start: Point, end: Point) -> String {
     }
 }
 
-/// The chat `thread` names, as the review bar keys it, or the last used one.
-fn source_conversation(
-    workspace: &Workspace,
-    thread: Option<&str>,
-    cx: &App,
-) -> Option<Entity<ConversationView>> {
-    let threads = super::zzed_thread_target::threads_in(workspace, cx);
-    let key = thread
-        .filter(|key| {
-            threads
-                .iter()
-                .any(|candidate| candidate.key.as_ref() == *key)
-        })
-        .map(str::to_string)
-        .or_else(|| {
-            threads
-                .iter()
-                .find(|candidate| candidate.is_current)
-                .map(|candidate| candidate.key.to_string())
-        })?;
-    super::zzed_thread_target::conversation_for_key(workspace, &key, cx)
-}
-
-/// Titled after the chat it's about if `title` is none. `context` is added to
-/// the prompt when the side tab can't get the chat's history.
-pub(crate) fn explain_in_side_tab(
+/// Sends `prompt` in a new side tab, forked from the last used chat where its
+/// agent can fork, so the agent keeps what it knows.
+pub(crate) fn ask_in_side_tab(
     workspace: &mut Workspace,
-    title: Option<SharedString>,
+    title: SharedString,
     prompt: String,
-    context: Option<String>,
-    thread: Option<&str>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
     let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
         return;
     };
-    let source = source_conversation(workspace, thread, cx);
+    let source = super::zzed_thread_target::current_conversation(workspace, cx);
     let agent = source
         .as_ref()
         .map(|source| source.read(cx).agent_key().clone());
     let root_thread = source
         .as_ref()
         .and_then(|source| source.read(cx).root_thread(cx));
-    let title = title
-        .or_else(|| {
-            let title = root_thread.as_ref()?.read(cx).title()?;
-            Some(format!("Explain: {title}").into())
-        })
-        .unwrap_or_else(|| "Explain".into());
     let fork = root_thread.as_ref().and_then(|thread| {
         let last_entry = thread.read(cx).entries().len().checked_sub(1)?;
         if !cx.has_flag::<AcpBetaFeatureFlag>() {
@@ -260,10 +308,6 @@ pub(crate) fn explain_in_side_tab(
     let Some((fork, work_dirs)) = fork else {
         // No chat to fork from, or its agent can't fork: a fresh chat with
         // the same agent reads the code without the chat's history.
-        let prompt = match context {
-            Some(context) => format!("{prompt}\n\n{context}"),
-            None => prompt,
-        };
         let conversation_view = panel.update(cx, |panel, cx| {
             panel.zzed_explain_conversation_view(agent, None, None, title, prompt, window, cx)
         });
@@ -323,7 +367,7 @@ pub(crate) fn render_explain_again(
     if !is_explain_thread || !is_last_turn {
         return None;
     }
-    let current = explain_choices(cx).style;
+    let current = last_explain_style(cx);
     Some(
         h_flex()
             .gap_1()
@@ -347,9 +391,7 @@ pub(crate) fn render_explain_again(
 
 /// The follow-up prompt for explaining again in `style`.
 pub(crate) fn explain_again_prompt(style: &str, cx: &mut App) -> String {
-    let mut choices = explain_choices(cx);
-    choices.style = style.to_string();
-    remember_explain_choices(choices, cx);
+    remember_explain_style(style, cx);
     format!(
         "Explain that again. {} {OVERVIEW_INSTRUCTION}",
         explain_style_instruction(style, cx)
@@ -399,19 +441,7 @@ impl AgentPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn quotes_the_message_only_when_the_selection_is_part_of_it() {
-        assert_eq!(
-            chat_selection_scope("one\ntwo"),
-            "Explain this part of an agent's reply:\n\n> one\n> two"
-        );
-        assert_eq!(chat_selection_context("all of it", "all of it\n"), None);
-        assert_eq!(
-            chat_selection_context("part", "part of it").as_deref(),
-            Some("For context, the message it's from:\n\n> part of it")
-        );
-    }
+    use language::Point;
 
     #[test]
     fn labels_selected_lines() {

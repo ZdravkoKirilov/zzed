@@ -6,22 +6,31 @@ use crate::ReplyToSelection;
 use crate::agent_images::{
     AgentImages, ImageFile, PreviewImage, open_image_preview, render_image_thumbnail,
 };
-use crate::agent_panel::zzed_thread_tab::zzed_explain::explain_chat_selection;
-use editor::zzed_explain::{ExplainAnswerIn, ExplainCode, explain_choices, explain_menu};
-use gpui::{EntityId, ImageSource, MouseButton, MouseDownEvent, Pixels, deferred, px};
+use crate::agent_panel::zzed_thread_tab::zzed_explain::insert_chat_explain_chip;
+use editor::zzed_explain::{ExplainCode, explain_menu};
+use gpui::{
+    DismissEvent, EntityId, ImageSource, MouseButton, MouseDownEvent, Pixels, anchored, deferred,
+    px,
+};
 
-/// State of the small "Reply" box shown under a selection in an agent
-/// reply. See `crate::zzed_quote` for what happens on Enter.
+/// What "Reply" or "Explain" opened under a selection in an agent reply. Both
+/// end in a chip in the message box; see `crate::zzed_quote`.
 pub(super) struct QuoteReply {
     /// Which markdown block (one paragraph group of an agent reply) it belongs to.
     markdown_id: EntityId,
-    /// Where to draw the box, relative to that markdown block.
+    /// Where to draw it, relative to that markdown block.
     anchor: gpui::Point<Pixels>,
     /// The selected text, as markdown.
     quote: String,
-    /// Single-line editor for the optional comment.
-    editor: Entity<Editor>,
-    _blur_subscription: Subscription,
+    input: QuoteInput,
+    _close_subscription: Subscription,
+}
+
+enum QuoteInput {
+    /// Single-line editor for the optional comment of a reply.
+    Comment(Entity<Editor>),
+    /// The styles to explain the selection in.
+    ExplainStyle(Entity<ContextMenu>),
 }
 
 impl ThreadView {
@@ -64,7 +73,7 @@ impl ThreadView {
     }
 
     /// Draws either the "Reply" and "Explain" buttons under a fresh selection, or the
-    /// comment box once "Reply" was clicked.
+    /// comment box or style picker that clicking one opened.
     pub(super) fn render_quote_reply_overlay(
         &self,
         markdown: &Entity<Markdown>,
@@ -75,19 +84,20 @@ impl ThreadView {
             .as_ref()
             .filter(|reply| reply.markdown_id == markdown.entity_id())
         {
-            return Some(self.render_quote_reply_box(reply, cx));
+            return Some(match &reply.input {
+                QuoteInput::Comment(editor) => {
+                    self.render_quote_reply_box(reply.anchor, editor.clone(), cx)
+                }
+                QuoteInput::ExplainStyle(menu) => {
+                    Self::render_explain_style_menu(reply.anchor, menu.clone())
+                }
+            });
         }
 
         let anchor = markdown.read(cx).selection_popover_anchor()?;
         let quote = markdown.read(cx).selected_markdown()?;
         let markdown_id = markdown.entity_id();
 
-        let choices = explain_choices(cx);
-        let destination = match choices.answer_in {
-            ExplainAnswerIn::SideTab => "a side tab",
-            ExplainAnswerIn::Chat => "this chat",
-        };
-        let markdown = markdown.clone();
         let explain_quote = quote.clone();
 
         let colors = cx.theme().colors();
@@ -121,18 +131,17 @@ impl ThreadView {
                     "Explain",
                     cx,
                 )
-                .tooltip(Tooltip::text(format!(
-                    "Explain the selected text, {} style, answered in {destination}. \
-                     Right-click the selection for other styles.",
-                    choices.style
-                )))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        let message = markdown.read(cx).source().to_string();
-                        let action = ExplainCode::default();
-                        this.explain_selection(explain_quote.clone(), message, action, window, cx);
+                        this.open_explain_menu(
+                            markdown_id,
+                            anchor,
+                            explain_quote.clone(),
+                            window,
+                            cx,
+                        );
                     }),
                 ),
             );
@@ -163,38 +172,82 @@ impl ThreadView {
             .child(Label::new(label))
     }
 
-    /// Deferred because explaining reads this chat's views, and looks them up
-    /// through the workspace, while this one is still being updated.
-    fn explain_selection(
-        &self,
+    fn open_explain_menu(
+        &mut self,
+        markdown_id: EntityId,
+        anchor: gpui::Point<Pixels>,
         quote: String,
-        message: String,
-        action: ExplainCode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let workspace = self.workspace.clone();
-        let conversation = self.server_view.clone();
-        window.defer(cx, move |window, cx| {
-            let Some((workspace, conversation)) = workspace.upgrade().zip(conversation.upgrade())
-            else {
-                return;
-            };
-            workspace.update(cx, |workspace, cx| {
-                explain_chat_selection(
-                    workspace,
-                    &conversation,
-                    &quote,
-                    &message,
-                    &action,
-                    window,
-                    cx,
-                );
-            });
+        let this = cx.weak_entity();
+        let explain_quote = quote.clone();
+        let menu = ContextMenu::build(window, cx, move |menu, _, cx| {
+            explain_menu(
+                menu.header("Explain"),
+                move |style, window, cx| {
+                    this.update(cx, |this, cx| {
+                        this.add_explain_chip(&explain_quote, style, window, cx);
+                    })
+                    .log_err();
+                },
+                cx,
+            )
         });
+        let close_subscription =
+            cx.subscribe_in(&menu, window, |this, menu, _: &DismissEvent, window, cx| {
+                this.quote_reply = None;
+                if menu.focus_handle(cx).contains_focused(window, cx) {
+                    this.message_editor.focus_handle(cx).focus(window, cx);
+                }
+                cx.notify();
+            });
+        window.focus(&menu.focus_handle(cx), cx);
+        self.quote_reply = Some(QuoteReply {
+            markdown_id,
+            anchor,
+            quote,
+            input: QuoteInput::ExplainStyle(menu),
+            _close_subscription: close_subscription,
+        });
+        cx.notify();
     }
 
-    fn render_quote_reply_box(&self, reply: &QuoteReply, cx: &Context<Self>) -> AnyElement {
+    fn add_explain_chip(
+        &mut self,
+        quote: &str,
+        style: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self.message_editor.read(cx).editor().clone();
+        insert_chat_explain_chip(&editor, quote, style, window, cx);
+        self.message_editor.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Kept inside the window, and above the rest of the thread like other menus.
+    fn render_explain_style_menu(
+        anchor: gpui::Point<Pixels>,
+        menu: Entity<ContextMenu>,
+    ) -> AnyElement {
+        deferred(
+            div()
+                .absolute()
+                .left(anchor.x)
+                .top(anchor.y + px(4.))
+                .child(anchored().snap_to_window_with_margin(px(8.)).child(menu)),
+        )
+        .with_priority(1)
+        .into_any_element()
+    }
+
+    fn render_quote_reply_box(
+        &self,
+        anchor: gpui::Point<Pixels>,
+        editor: Entity<Editor>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let box_element = h_flex()
             .key_context("AgentQuoteReplyEditor")
             .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
@@ -212,7 +265,7 @@ impl ThreadView {
                     .size(IconSize::Small)
                     .color(Color::Muted),
             )
-            .child(div().flex_1().min_w_0().child(reply.editor.clone()))
+            .child(div().flex_1().min_w_0().child(editor))
             .child(
                 IconButton::new("submit-quote-reply", IconName::Return)
                     .icon_size(IconSize::XSmall)
@@ -223,7 +276,7 @@ impl ThreadView {
                     })),
             );
 
-        Self::position_quote_overlay(reply.anchor, box_element.into_any_element())
+        Self::position_quote_overlay(anchor, box_element.into_any_element())
     }
 
     /// Places `element` just below `anchor`, painted above the rest of the
@@ -286,8 +339,8 @@ impl ThreadView {
             markdown_id,
             anchor,
             quote,
-            editor,
-            _blur_subscription: blur_subscription,
+            input: QuoteInput::Comment(editor),
+            _close_subscription: blur_subscription,
         });
         cx.notify();
     }
@@ -296,7 +349,10 @@ impl ThreadView {
         let Some(reply) = self.quote_reply.take() else {
             return;
         };
-        let comment = reply.editor.read(cx).text(cx);
+        let QuoteInput::Comment(editor) = &reply.input else {
+            return;
+        };
+        let comment = editor.read(cx).text(cx);
         self.message_editor.update(cx, |message_editor, cx| {
             message_editor.insert_quote_chip(&reply.quote, &comment, window, cx);
         });
@@ -529,16 +585,10 @@ impl ThreadView {
     ) -> ContextMenu {
         let explain = {
             let entity = entity.clone();
-            let markdown_entity = markdown_entity.clone();
             let quote = selected_markdown.clone();
-            move |style: Option<String>, window: &mut Window, cx: &mut App| {
-                let message = markdown_entity.read(cx).source().to_string();
-                let action = ExplainCode {
-                    style,
-                    ..Default::default()
-                };
+            move |style: &str, window: &mut Window, cx: &mut App| {
                 entity.update(cx, |this, cx| {
-                    this.explain_selection(quote.to_string(), message, action, window, cx);
+                    this.add_explain_chip(&quote, style, window, cx);
                 });
             }
         };
@@ -558,7 +608,7 @@ impl ThreadView {
             },
         )
         .submenu("Explain Selection", move |menu, _, cx| {
-            explain_menu(menu, "This chat".into(), explain.clone(), cx)
+            explain_menu(menu, explain.clone(), cx)
         })
     }
 
@@ -639,10 +689,22 @@ impl ThreadView {
                 move |this, action: &ExplainCode, window, cx| {
                     let quote = markdown.read(cx).selected_markdown();
                     match quote.filter(|_| action.scope.is_none()) {
-                        Some(quote) => {
-                            let message = markdown.read(cx).source().to_string();
-                            this.explain_selection(quote, message, action.clone(), window, cx);
-                        }
+                        Some(quote) => match &action.style {
+                            Some(style) => this.add_explain_chip(&quote, style, window, cx),
+                            None => {
+                                let anchor = markdown
+                                    .read(cx)
+                                    .selection_popover_anchor()
+                                    .unwrap_or_default();
+                                this.open_explain_menu(
+                                    markdown.entity_id(),
+                                    anchor,
+                                    quote,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        },
                         None => cx.propagate(),
                     }
                 }
